@@ -8,12 +8,14 @@
 //! `RGBA8` pixel buffer — with zero browser or WebView dependency.
 
 mod color;
+mod effects;
 mod geometry;
 mod paint;
 mod text;
 mod woff;
 
 use crate::color::ColorContext;
+use crate::effects::{apply_image_filters, gaussian_blur};
 use crate::geometry::{
     apply_mask_layer, build_shape_path, paint_shape, paint_shape_masked, render_svg_paths,
 };
@@ -318,6 +320,90 @@ impl OimDocument {
 
         let layer_type = layer.get("type").and_then(Value::as_str).unwrap_or("");
 
+        // If layer has a `blur` effect, render into an offscreen pixmap, blur it, and composite back
+        let layer_blur_radius = layer
+            .get("effects")
+            .and_then(Value::as_array)
+            .and_then(|arr| {
+                arr.iter()
+                    .find(|fx| fx.get("kind").and_then(Value::as_str) == Some("blur"))
+                    .and_then(|fx| fx.get("radius").and_then(Value::as_f64))
+                    .map(|v| v as f32)
+            })
+            .unwrap_or(0.0);
+
+        if layer_blur_radius > 0.1
+            && let Some(mut offscreen) = Pixmap::new(pixmap.width(), pixmap.height())
+        {
+            self.render_layer_body(
+                &mut offscreen,
+                font_system,
+                swash_cache,
+                layer,
+                layer_type,
+                lang,
+                colors,
+                parent_tf,
+                tf,
+                x,
+                y,
+                w,
+                h,
+                rotation,
+                opacity,
+            );
+            let scale = (tf.sx.hypot(tf.ky)).max(0.01);
+            gaussian_blur(&mut offscreen, layer_blur_radius * scale);
+            pixmap.draw_pixmap(
+                0,
+                0,
+                offscreen.as_ref(),
+                &tiny_skia::PixmapPaint::default(),
+                Transform::identity(),
+                None,
+            );
+            return;
+        }
+
+        self.render_layer_body(
+            pixmap,
+            font_system,
+            swash_cache,
+            layer,
+            layer_type,
+            lang,
+            colors,
+            parent_tf,
+            tf,
+            x,
+            y,
+            w,
+            h,
+            rotation,
+            opacity,
+        );
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_layer_body(
+        &self,
+        pixmap: &mut Pixmap,
+        font_system: &mut cosmic_text::FontSystem,
+        swash_cache: &mut SwashCache,
+        layer: &Value,
+        layer_type: &str,
+        lang: &str,
+        colors: &ColorContext,
+        parent_tf: Transform,
+        tf: Transform,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        rotation: f32,
+        opacity: f32,
+    ) {
+
         // Mask layers (`mask: {}` or `mask: { mode: "cutout" }`) paint a window frame or punch a cutout
         if layer.get("mask").is_some() {
             apply_mask_layer(
@@ -375,8 +461,11 @@ impl OimDocument {
                         }
                     } else if let Some(uri) = src_str
                         && uri.starts_with("data:image/")
-                        && let Some(pm) = decode_data_uri_pixmap(uri)
+                        && let Some(mut pm) = decode_data_uri_pixmap(uri)
                     {
+                        if let Some(filters) = img.get("filters") {
+                            apply_image_filters(&mut pm, filters, 1.0);
+                        }
                         draw_fitted_pixmap(pixmap, &pm, w, h, fit, tf, opacity);
                     }
                 }

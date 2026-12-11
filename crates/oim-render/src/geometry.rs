@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::color::{ColorContext, parse_css_color};
+use crate::effects::{apply_image_filters, gaussian_blur};
 use crate::paint::{
     build_paint, decode_data_uri_pixmap, draw_fitted_pixmap_ex, parse_blend_mode, resolve_resource,
 };
@@ -532,15 +533,40 @@ pub fn paint_shape(
     layer_opacity: f32,
 ) {
     let blend = parse_blend_mode(layer.get("blend").and_then(Value::as_str));
-    // Simple offset drop shadow (non-blurred approximation in v1; clean & fast)
+    // Backdrop filter effect (e.g. `filter-shape`: filters pixels behind the shape clipped by its silhouette)
     if let Some(effects) = layer.get("effects").and_then(Value::as_array) {
+        let scale = (transform.sx.hypot(transform.ky)).max(0.01);
+        for fx in effects {
+            if fx.get("kind").and_then(Value::as_str) == Some("backdrop") {
+                let mut bg = pixmap.clone();
+                apply_image_filters(&mut bg, fx, scale);
+                let mut mask = Mask::new(pixmap.width(), pixmap.height());
+                if let Some(m) = mask.as_mut() {
+                    m.fill_path(path, FillRule::Winding, true, transform);
+                }
+                pixmap.draw_pixmap(
+                    0,
+                    0,
+                    bg.as_ref(),
+                    &PixmapPaint::default(),
+                    Transform::identity(),
+                    mask.as_ref(),
+                );
+            }
+        }
+    }
+
+    // Drop shadow effects (with real Gaussian blur when blur > 0)
+    if let Some(effects) = layer.get("effects").and_then(Value::as_array) {
+        let scale = (transform.sx.hypot(transform.ky)).max(0.01);
         for fx in effects {
             if fx.get("kind").and_then(Value::as_str) == Some("shadow")
                 && !fx.get("inner").and_then(Value::as_bool).unwrap_or(false)
             {
                 let sx = fx.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                let sy = fx.get("y").and_then(Value::as_f64).unwrap_or(4.0) as f32;
-                let op = fx.get("opacity").and_then(Value::as_f64).unwrap_or(0.18) as f32;
+                let sy = fx.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                let blur = fx.get("blur").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                let op = fx.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
                 let col = fx
                     .get("color")
                     .and_then(|c| colors.resolve_color(c, op * layer_opacity))
@@ -553,7 +579,23 @@ pub fn paint_shape(
                 sp.set_color(col);
                 sp.anti_alias = true;
                 let stf = transform.pre_translate(sx, sy);
-                pixmap.fill_path(path, &sp, FillRule::Winding, stf, None);
+                if blur > 0.1 {
+                    if let Some(mut shadow_pm) = Pixmap::new(pixmap.width(), pixmap.height()) {
+                        shadow_pm.fill_path(path, &sp, FillRule::Winding, stf, None);
+                        // CSS box-shadow blur radius = 2 * sigma
+                        gaussian_blur(&mut shadow_pm, (blur * 0.5) * scale);
+                        pixmap.draw_pixmap(
+                            0,
+                            0,
+                            shadow_pm.as_ref(),
+                            &PixmapPaint::default(),
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                } else {
+                    pixmap.fill_path(path, &sp, FillRule::Winding, stf, None);
+                }
             }
         }
     }
@@ -589,6 +631,10 @@ pub fn paint_shape(
                             op * layer_opacity,
                             BlendMode::SourceOver,
                         );
+                        if let Some(filters) = fill.get("filters") {
+                            let scale = (transform.sx.hypot(transform.ky)).max(0.01);
+                            apply_image_filters(&mut tmp, filters, scale);
+                        }
                         let pp = PixmapPaint {
                             blend_mode: blend,
                             ..PixmapPaint::default()
