@@ -40,17 +40,25 @@ pub fn build_shape_path(geom: &Value, corners: Option<&Value>, w: f32, h: f32) -
         }
         "preset" => {
             let name = geom.get("name").and_then(Value::as_str).unwrap_or("rect");
-            build_preset_polygon(name, w, h).or_else(|| {
-                if name == "circle" || name == "oval" {
-                    ellipse_path(w * 0.5, h * 0.5, w * 0.45, h * 0.45)
-                } else if preset_svg_path(name).is_some() {
-                    // Handled by `render_preset_svg` for exact canonical SVG curves
-                    None
-                } else {
-                    let radii = parse_corners(corners, w, h);
-                    rounded_rect_path(0.0, 0.0, w, h, radii)
+            match name {
+                "circle" | "oval" => ellipse_path(w * 0.5, h * 0.5, w * 0.5, h * 0.5),
+                "arch" => {
+                    let r = (w * 0.5).min(h).max(0.0);
+                    rounded_rect_path(0.0, 0.0, w, h, [r, r, 0.0, 0.0])
                 }
-            })
+                "pill" | "capsule" => {
+                    let r = (w.min(h) * 0.5).max(0.0);
+                    rounded_rect_path(0.0, 0.0, w, h, [r, r, r, r])
+                }
+                _ => build_preset_polygon(name, w, h).or_else(|| {
+                    if preset_svg_path(name).is_some() {
+                        None
+                    } else {
+                        let radii = parse_corners(corners, w, h);
+                        rounded_rect_path(0.0, 0.0, w, h, radii)
+                    }
+                }),
+            }
         }
         _ => None,
     }
@@ -99,10 +107,24 @@ fn build_preset_polygon(name: &str, w: f32, h: f32) -> Option<Path> {
         ],
         _ => return None,
     };
+    // Normalize polygon points to fill 0..w, 0..h (matching canonical `presetPath` in @oim-media/core)
+    let mut min_x = f32::INFINITY;
+    let mut max_x = f32::NEG_INFINITY;
+    let mut min_y = f32::INFINITY;
+    let mut max_y = f32::NEG_INFINITY;
+    for &(px, py) in pts {
+        min_x = min_x.min(px);
+        max_x = max_x.max(px);
+        min_y = min_y.min(py);
+        max_y = max_y.max(py);
+    }
+    let span_x = (max_x - min_x).max(1e-4);
+    let span_y = (max_y - min_y).max(1e-4);
+
     let mut pb = PathBuilder::new();
     for (i, &(px, py)) in pts.iter().enumerate() {
-        let x = px * w / 100.0;
-        let y = py * h / 100.0;
+        let x = (px - min_x) * w / span_x;
+        let y = (py - min_y) * h / span_y;
         if i == 0 {
             pb.move_to(x, y);
         } else {
@@ -241,13 +263,23 @@ pub fn build_geometry_mask(
         return Some(mask);
     }
 
-    // Curved preset (`cloud`, `arch`, `heart`, etc.) or single-path SVG silhouette (`marco-svg`)
+    // Curved preset (`cloud`, `heart`, etc.) or single-path SVG silhouette (`marco-svg`)
     let svg_doc = match geom.get("kind").and_then(Value::as_str) {
         Some("preset") => {
             let name = geom.get("name").and_then(Value::as_str)?;
             let (d, _) = preset_svg_path(name)?;
+            // Compute tight bounding box of the canonical 0..100 path and normalize to fill 0..w, 0..h
+            let probe = format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><path d="{d}" fill="#ffffff"/></svg>"##
+            );
+            let probe_tree = resvg::usvg::Tree::from_str(&probe, &resvg::usvg::Options::default()).ok()?;
+            let bb = probe_tree.root().bounding_box();
             format!(
-                r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="{d}" fill="#ffffff"/></svg>"##
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="{} {} {} {}" preserveAspectRatio="none"><path d="{d}" fill="#ffffff"/></svg>"##,
+                bb.left(),
+                bb.top(),
+                bb.width().max(1e-4),
+                bb.height().max(1e-4)
             )
         }
         Some("paths") => {
@@ -395,8 +427,17 @@ fn render_preset_stroke_svg(
         if sw <= 0.0 {
             continue;
         }
+        let probe = format!(
+            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><path d="{d}" fill="#ffffff"/></svg>"##
+        );
+        let (vx, vy, vw, vh) = resvg::usvg::Tree::from_str(&probe, &resvg::usvg::Options::default())
+            .map(|t| {
+                let bb = t.root().bounding_box();
+                (bb.left(), bb.top(), bb.width().max(1e-4), bb.height().max(1e-4))
+            })
+            .unwrap_or((0.0, 0.0, 100.0, 100.0));
         let svg = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 100 100" preserveAspectRatio="none" opacity="{layer_opacity}"><path d="{d}" fill="none" stroke="{}" stroke-width="{sw}" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg>"#,
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="{vx} {vy} {vw} {vh}" preserveAspectRatio="none" opacity="{layer_opacity}"><path d="{d}" fill="none" stroke="{}" stroke-width="{sw}" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg>"#,
             escape_attr(sc)
         );
         let opt = resvg::usvg::Options::default();
