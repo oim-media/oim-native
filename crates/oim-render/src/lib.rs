@@ -69,6 +69,9 @@ pub struct RenderOptions {
     pub width: Option<u32>,
     /// Output height in pixels. Defaults to the document's native canvas height.
     pub height: Option<u32>,
+    /// When `true` and `(width, height)` has a different aspect ratio than the canvas,
+    /// letterboxes the canvas centered (`contain`) instead of stretching.
+    pub letterbox: bool,
 }
 
 /// Rendered straight-alpha `RGBA8` image (`width * height * 4` bytes).
@@ -178,9 +181,17 @@ impl OimDocument {
         }
 
         let mut pixmap = Pixmap::new(out_w, out_h).ok_or(RenderError::InvalidCanvas)?;
-        let sx = out_w as f32 / self.canvas_width as f32;
-        let sy = out_h as f32 / self.canvas_height as f32;
-        let root_tf = Transform::from_scale(sx, sy);
+        let root_tf = if options.letterbox {
+            let s = (out_w as f32 / self.canvas_width as f32)
+                .min(out_h as f32 / self.canvas_height as f32);
+            let dx = (out_w as f32 - self.canvas_width as f32 * s) * 0.5;
+            let dy = (out_h as f32 - self.canvas_height as f32 * s) * 0.5;
+            Transform::from_translate(dx, dy).pre_scale(s, s)
+        } else {
+            let sx = out_w as f32 / self.canvas_width as f32;
+            let sy = out_h as f32 / self.canvas_height as f32;
+            Transform::from_scale(sx, sy)
+        };
 
         let colors = ColorContext::from_document(&self.metadata, options.palette.as_deref());
         let active_lang = resolve_active_language(&self.languages, options.language.as_deref());

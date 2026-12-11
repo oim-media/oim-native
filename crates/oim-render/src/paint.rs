@@ -189,7 +189,11 @@ pub fn build_paint<'a>(
             Some(paint)
         }
         "gradient" => {
-            let grad = fill.get("gradient")?;
+            let preset_grad = fill
+                .get("preset")
+                .and_then(Value::as_str)
+                .and_then(canonical_gradient_preset);
+            let grad = fill.get("gradient").or(preset_grad.as_ref())?;
             let gtype = grad
                 .get("type")
                 .and_then(Value::as_str)
@@ -322,6 +326,39 @@ pub fn draw_fitted_pixmap(
         opacity,
         BlendMode::SourceOver,
     );
+}
+
+/// Canonical named gradient presets from `@oim-media/core/src/v2/gradient-presets.ts`.
+fn canonical_gradient_preset(name: &str) -> Option<Value> {
+    match name {
+        "sunset-gold" => Some(serde_json::json!({
+            "type": "linear", "angle": 180,
+            "stops": [
+                { "color": "#FDE047", "at": 0.0 },
+                { "color": "#F97316", "at": 0.5 },
+                { "color": "#BE185D", "at": 1.0 }
+            ]
+        })),
+        "metallic-chrome" => Some(serde_json::json!({
+            "type": "linear", "angle": 180,
+            "stops": [
+                { "color": "#FFFFFF", "at": 0.0 },
+                { "color": "#E2E8F0", "at": 0.35 },
+                { "color": "#64748B", "at": 0.5 },
+                { "color": "#0F172A", "at": 0.51 },
+                { "color": "#94A3B8", "at": 0.75 },
+                { "color": "#FFFFFF", "at": 1.0 }
+            ]
+        })),
+        "neon-glow" => Some(serde_json::json!({
+            "type": "linear", "angle": 90,
+            "stops": [
+                { "color": "#67E8F9", "at": 0.0 },
+                { "color": "#A5F3FC", "at": 1.0 }
+            ]
+        })),
+        _ => None,
+    }
 }
 
 /// Helper to build a tiled pattern paint (unused in v1, kept private if needed later).

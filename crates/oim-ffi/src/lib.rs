@@ -218,6 +218,7 @@ pub unsafe extern "C" fn oim_render_rgba(
         palette: unsafe { opt_cstr(palette) },
         width: Some(target_w),
         height: Some(target_h),
+        letterbox: false,
     };
 
     match inner.render(&opts) {
@@ -257,6 +258,7 @@ pub unsafe extern "C" fn oim_render_png(
         palette: unsafe { opt_cstr(palette) },
         width: (width > 0).then_some(width),
         height: (height > 0).then_some(height),
+        letterbox: false,
     };
 
     match inner.render_png(&opts) {

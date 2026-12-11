@@ -51,7 +51,18 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         // Conformance vectors include unsigned/synthetic tests, so open without refusing unsigned
         match OimDocument::from_bytes_with_policy(&bytes, false) {
             Ok(doc) => {
-                match doc.render_png(&RenderOptions::default()) {
+                // Match web golden viewport: 800x600 letterboxed when canvas exceeds 800x600
+                let opts = if doc.width() > 800 || doc.height() > 600 {
+                    RenderOptions {
+                        width: Some(800),
+                        height: Some(600),
+                        letterbox: true,
+                        ..Default::default()
+                    }
+                } else {
+                    RenderOptions::default()
+                };
+                match doc.render_png(&opts) {
                     Ok(png) => {
                         let out_path = out_dir.join(format!("{stem}.png"));
                         fs::write(&out_path, &png)?;

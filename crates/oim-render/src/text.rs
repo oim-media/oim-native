@@ -219,15 +219,16 @@ pub fn render_text_layer(
             } else {
                 run.line_height
             };
-            let x0 = run.glyphs.first().map_or(0.0, |g| g.x);
-            let x1 = run.glyphs.last().map_or(0.0, |g| g.x + g.w);
-            if x1 > x0
-                && let Some(rect) = Rect::from_xywh(
-                    (x0 - pad_x).max(0.0),
-                    top,
-                    (x1 - x0) + pad_x * 2.0,
-                    height,
-                )
+            let (hx, hw) = if is_marker {
+                let x0 = run.glyphs.first().map_or(0.0, |g| g.x);
+                let x1 = run.glyphs.last().map_or(0.0, |g| g.x + g.w);
+                ((x0 - pad_x).max(0.0), (x1 - x0) + pad_x * 2.0)
+            } else {
+                // "box" style spans the full text container width
+                (0.0, render_w as f32)
+            };
+            if hw > 0.0
+                && let Some(rect) = Rect::from_xywh(hx, top, hw, height)
             {
                 let path = PathBuilder::from_rect(rect);
                 local.fill_path(&path, &hp, FillRule::Winding, Transform::identity(), None);
@@ -324,6 +325,63 @@ pub fn render_text_layer(
             lp[1] = ((gp[1] as u16 * a + 127) / 255) as u8;
             lp[2] = ((gp[2] as u16 * a + 127) / 255) as u8;
             lp[3] = ((gp[3] as u16 * a + 127) / 255) as u8;
+        }
+    }
+
+    // Artistic 3D extrusion (`text.artistic.extrusion`): stamp offset copies behind the text
+    if let Some(ext) = text_block
+        .get("artistic")
+        .and_then(|a| a.get("extrusion"))
+    {
+        let depth = ext.get("depth").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 64.0) as i32;
+        if depth > 0 {
+            let angle_deg = ext.get("angle").and_then(Value::as_f64).unwrap_or(45.0) as f32;
+            let rad = angle_deg.to_radians();
+            let dx = rad.cos();
+            let dy = rad.sin();
+            let ext_col = ext
+                .get("color")
+                .and_then(|c| colors.resolve_color(c, layer_opacity))
+                .unwrap_or(Color::BLACK);
+            let u = ext_col.to_color_u8();
+            let shading = ext.get("shading").and_then(Value::as_bool).unwrap_or(false);
+
+            if let Some(mut stamp) = Pixmap::new(render_w, render_h) {
+                let ldata = local.data();
+                let sdata = stamp.data_mut();
+                for (lp, sp) in ldata
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .zip(sdata.as_chunks_mut::<4>().0.iter_mut())
+                {
+                    let a = lp[3] as u16;
+                    if a == 0 {
+                        continue;
+                    }
+                    let eff_a = (u.alpha() as u16 * a + 127) / 255;
+                    sp[0] = ((u.red() as u16 * eff_a + 127) / 255) as u8;
+                    sp[1] = ((u.green() as u16 * eff_a + 127) / 255) as u8;
+                    sp[2] = ((u.blue() as u16 * eff_a + 127) / 255) as u8;
+                    sp[3] = eff_a as u8;
+                }
+                let inv_scale = 1.0 / scale;
+                for step in (1..=depth).rev() {
+                    let op = if shading {
+                        (1.0 - (step as f32 / (depth as f32 + 2.0)) * 0.45).clamp(0.2, 1.0)
+                    } else {
+                        1.0
+                    };
+                    let stf = transform
+                        .pre_translate(dx * step as f32, dy * step as f32)
+                        .pre_scale(inv_scale, inv_scale);
+                    let pp = PixmapPaint {
+                        opacity: op,
+                        ..PixmapPaint::default()
+                    };
+                    pixmap.draw_pixmap(0, 0, stamp.as_ref(), &pp, stf, None);
+                }
+            }
         }
     }
 

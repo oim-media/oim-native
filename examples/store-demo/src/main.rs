@@ -151,6 +151,7 @@ impl NativeViewerApp {
             palette: self.selected_palette.clone(),
             width: Some(w),
             height: Some(h),
+            letterbox: false,
         };
         if let Ok(rendered) = work.doc.render(&opts) {
             work.last_render_ms = start.elapsed().as_secs_f32() * 1000.0;
