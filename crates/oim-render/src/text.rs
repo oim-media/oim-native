@@ -70,8 +70,7 @@ pub fn render_text_layer(
         .unwrap_or("Inter");
     let font_size = font_obj
         .and_then(|f| f.get("size"))
-        .and_then(Value::as_f64)
-        .map(|v| v as f32)
+        .and_then(|s| resolve_scalar_f32(s, lang))
         .unwrap_or(24.0)
         .max(1.0);
     let weight_num = font_obj
@@ -115,8 +114,7 @@ pub fn render_text_layer(
     } else {
         text_block
             .get("maxWidth")
-            .and_then(Value::as_f64)
-            .map(|v| v as f32)
+            .and_then(|v| resolve_scalar_f32(v, lang))
             .unwrap_or(1.0)
             .max(1.0)
     };
@@ -212,6 +210,28 @@ pub fn render_text_layer(
     let tf = transform.pre_scale(inv_scale, inv_scale);
     let paint = PixmapPaint::default();
     pixmap.draw_pixmap(0, 0, local.as_ref(), &paint, tf, None);
+}
+
+fn resolve_scalar_f32(val: &Value, lang: &str) -> Option<f32> {
+    match val {
+        Value::Number(n) => n.as_f64().map(|v| v as f32),
+        Value::Object(obj) => {
+            if let Some(modes) = obj.get("modes").and_then(Value::as_object) {
+                let primary = lang.split('-').next().unwrap_or(lang);
+                for candidate in [lang, primary] {
+                    if let Some((_, v)) = modes
+                        .iter()
+                        .find(|(k, _)| k.eq_ignore_ascii_case(candidate))
+                        && let Some(n) = v.as_f64()
+                    {
+                        return Some(n as f32);
+                    }
+                }
+            }
+            obj.get("value").and_then(Value::as_f64).map(|v| v as f32)
+        }
+        _ => None,
+    }
 }
 
 fn capitalize_words(s: &str) -> String {

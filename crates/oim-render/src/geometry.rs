@@ -21,8 +21,8 @@ pub fn build_shape_path(geom: &Value, corners: Option<&Value>, w: f32, h: f32) -
         "ellipse" => ellipse_path(w * 0.5, h * 0.5, w * 0.5, h * 0.5),
         "line" => {
             let mut pb = PathBuilder::new();
-            pb.move_to(0.0, h * 0.5);
-            pb.line_to(w, h * 0.5);
+            pb.move_to(w * 0.05, h * 0.5);
+            pb.line_to(w * 0.95, h * 0.5);
             pb.finish()
         }
         "polygon" => {
@@ -36,32 +36,146 @@ pub fn build_shape_path(geom: &Value, corners: Option<&Value>, w: f32, h: f32) -
         }
         "preset" => {
             let name = geom.get("name").and_then(Value::as_str).unwrap_or("rect");
-            match name {
-                "circle" | "oval" => ellipse_path(w * 0.5, h * 0.5, w * 0.5, h * 0.5),
-                "pill" | "capsule" => {
-                    let r = w.min(h) * 0.5;
-                    rounded_rect_path(0.0, 0.0, w, h, [r, r, r, r])
-                }
-                "diamond" => {
-                    let mut pb = PathBuilder::new();
-                    pb.move_to(w * 0.5, 0.0);
-                    pb.line_to(w, h * 0.5);
-                    pb.line_to(w * 0.5, h);
-                    pb.line_to(0.0, h * 0.5);
-                    pb.close();
-                    pb.finish()
-                }
-                "triangle" => regular_polygon_path(w, h, 3),
-                "hexagon" => regular_polygon_path(w, h, 6),
-                "star" => star_path(w, h, 5, 0.45),
-                _ => {
+            build_preset_polygon(name, w, h).or_else(|| {
+                if name == "circle" || name == "oval" {
+                    ellipse_path(w * 0.5, h * 0.5, w * 0.45, h * 0.45)
+                } else if preset_svg_path(name).is_some() {
+                    // Handled by `render_preset_svg` for exact canonical SVG curves
+                    None
+                } else {
                     let radii = parse_corners(corners, w, h);
                     rounded_rect_path(0.0, 0.0, w, h, radii)
                 }
-            }
+            })
         }
         _ => None,
     }
+}
+
+/// Canonical SVG path strings (viewBox 0 0 100 100) from `@oim-media/core/src/geoShapes.ts`.
+pub fn preset_svg_path(name: &str) -> Option<(&'static str, bool)> {
+    match name {
+        "heart" => Some(("M 50,88 C 10,60 -5,30 15,12 C 30,-2 50,5 50,25 C 50,5 70,-2 85,12 C 105,30 90,60 50,88 Z", true)),
+        "blob" => Some(("M 50,10 C 75,10 92,25 90,50 C 88,75 75,90 50,90 C 25,90 10,75 10,50 C 10,25 25,10 50,10 Z", true)),
+        "scribble" => Some(("M 5,80 Q 25,65 50,75 T 95,70 Q 75,85 50,82 T 5,88", false)),
+        "pill" | "capsule" => Some(("M 30,25 L 70,25 C 83.8,25 95,36.2 95,50 C 95,63.8 83.8,75 70,75 L 30,75 C 16.2,75 5,63.8 5,50 C 5,36.2 16.2,25 30,25 Z", true)),
+        "moon" => Some(("M 50,5 C 25.15,5 5,25.15 5,50 C 5,74.85 25.15,95 50,95 C 30,80 30,20 50,5 Z", true)),
+        "cloud" => Some(("M 25,85 C 8,85 5,62 22,58 C 14,40 35,32 45,42 C 48,22 75,20 78,42 C 96,40 97,66 80,68 C 80,78 78,85 68,85 Z", true)),
+        "drop" => Some(("M 50,5 C 62,25 80,45 80,65 C 80,81.5 66.5,95 50,95 C 33.5,95 20,81.5 20,65 C 20,45 38,25 50,5 Z", true)),
+        "bubble" => Some(("M 20,5 L 80,5 C 88.3,5 95,11.7 95,20 L 95,57 C 95,65.3 88.3,72 80,72 L 42,72 L 22,93 L 28,72 L 20,72 C 11.7,72 5,65.3 5,57 L 5,20 C 5,11.7 11.7,5 20,5 Z", true)),
+        "flower" => Some(("M 65.6,41.0 C 85.5,35.7 97.5,39.9 95.0,50.0 C 97.5,60.1 85.5,64.3 65.6,59.0 C 80.1,73.5 82.5,86.1 72.5,89.0 C 65.0,96.2 55.3,87.9 50.0,68.0 C 44.7,87.9 35.0,96.2 27.5,89.0 C 17.5,86.1 19.9,73.5 34.4,59.0 C 14.5,64.3 2.5,60.1 5.0,50.0 C 2.5,39.9 14.5,35.7 34.4,41.0 C 19.9,26.5 17.5,13.9 27.5,11.0 C 35.0,3.8 44.7,12.1 50.0,32.0 C 55.3,12.1 65.0,3.8 72.5,11.0 C 82.5,13.9 80.1,26.5 65.6,41.0 Z", true)),
+        "arch" => Some(("M 5,95 L 5,50 C 5,25.15 25.15,5 50,5 C 74.85,5 95,25.15 95,50 L 95,95 Z", true)),
+        _ => None,
+    }
+}
+
+/// Render a curved canonical `preset` shape via `resvg` with exact 0..100 coordinates.
+#[allow(clippy::too_many_arguments)]
+pub fn render_preset_svg(
+    pixmap: &mut Pixmap,
+    name: &str,
+    layer: &Value,
+    colors: &ColorContext,
+    w: f32,
+    h: f32,
+    transform: Transform,
+    layer_opacity: f32,
+) -> bool {
+    let Some((d, fillable)) = preset_svg_path(name) else {
+        return false;
+    };
+    let fill_str = if fillable {
+        layer
+            .get("fills")
+            .and_then(Value::as_array)
+            .and_then(|fs| fs.first())
+            .and_then(|f| f.get("value"))
+            .and_then(|v| colors.resolve_str(v))
+            .unwrap_or("none")
+    } else {
+        "none"
+    };
+    let stroke_val = layer
+        .get("strokes")
+        .and_then(Value::as_array)
+        .and_then(|ss| ss.first());
+    let stroke_str = stroke_val
+        .and_then(|s| s.get("paint"))
+        .and_then(|p| p.get("value"))
+        .and_then(|v| colors.resolve_str(v));
+    let stroke_w = stroke_val
+        .and_then(|s| s.get("width"))
+        .and_then(Value::as_f64)
+        .unwrap_or(0.0);
+
+    let mut svg = String::with_capacity(512);
+    let _ = write!(
+        svg,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 100 100" preserveAspectRatio="none" opacity="{layer_opacity}"><path d="{d}" fill="{}""#,
+        escape_attr(fill_str)
+    );
+    if let Some(sc) = stroke_str
+        && stroke_w > 0.0
+    {
+        let _ = write!(svg, r#" stroke="{}" stroke-width="{stroke_w}""#, escape_attr(sc));
+    }
+    svg.push_str("/></svg>");
+
+    let opt = resvg::usvg::Options::default();
+    if let Ok(tree) = resvg::usvg::Tree::from_str(&svg, &opt) {
+        let scale = (transform.sx.hypot(transform.ky)).max(0.01);
+        let pw = (w * scale).ceil().max(1.0) as u32;
+        let ph = (h * scale).ceil().max(1.0) as u32;
+        if let Some(mut local) = Pixmap::new(pw, ph) {
+            let mut pmut = local.as_mut();
+            resvg::render(&tree, Transform::from_scale(scale, scale), &mut pmut);
+            let inv = 1.0 / scale;
+            let tf = transform.pre_scale(inv, inv);
+            let paint = tiny_skia::PixmapPaint::default();
+            pixmap.draw_pixmap(0, 0, local.as_ref(), &paint, tf, None);
+        }
+    }
+    true
+}
+
+/// Canonical polygon presets in `0 0 100 100` from `@oim-media/core/src/geoShapes.ts`.
+fn build_preset_polygon(name: &str, w: f32, h: f32) -> Option<Path> {
+    let pts: &[(f32, f32)] = match name {
+        "triangle" => &[(50.0, 5.0), (95.0, 90.0), (5.0, 90.0)],
+        "star" => &[
+            (50.0, 2.0), (62.0, 38.0), (100.0, 38.0), (69.0, 59.0), (80.0, 95.0),
+            (50.0, 73.0), (20.0, 95.0), (31.0, 59.0), (0.0, 38.0), (38.0, 38.0),
+        ],
+        "arrow" => &[(5.0, 40.0), (60.0, 40.0), (60.0, 20.0), (95.0, 50.0), (60.0, 80.0), (60.0, 60.0), (5.0, 60.0)],
+        "diamond" => &[(50.0, 5.0), (95.0, 50.0), (50.0, 95.0), (5.0, 50.0)],
+        "hexagon" => &[(25.0, 5.0), (75.0, 5.0), (95.0, 50.0), (75.0, 95.0), (25.0, 95.0), (5.0, 50.0)],
+        "octagon" => &[(30.0, 5.0), (70.0, 5.0), (95.0, 30.0), (95.0, 70.0), (70.0, 95.0), (30.0, 95.0), (5.0, 70.0), (5.0, 30.0)],
+        "pentagon" => &[(50.0, 5.0), (94.7, 37.5), (77.6, 90.0), (22.4, 90.0), (5.3, 37.5)],
+        "cross" => &[
+            (35.0, 5.0), (65.0, 5.0), (65.0, 35.0), (95.0, 35.0), (95.0, 65.0), (65.0, 65.0),
+            (65.0, 95.0), (35.0, 95.0), (35.0, 65.0), (5.0, 65.0), (5.0, 35.0), (35.0, 35.0),
+        ],
+        "bolt" => &[(62.0, 5.0), (18.0, 58.0), (46.0, 58.0), (34.0, 95.0), (82.0, 40.0), (55.0, 40.0), (72.0, 5.0)],
+        "burst" => &[
+            (95.0, 50.0), (82.8, 58.8), (89.0, 72.5), (74.0, 74.0), (72.5, 89.0), (58.8, 82.8),
+            (50.0, 95.0), (41.2, 82.8), (27.5, 89.0), (26.0, 74.0), (11.0, 72.5), (17.2, 58.8),
+            (5.0, 50.0), (17.2, 41.2), (11.0, 27.5), (26.0, 26.0), (27.5, 11.0), (41.2, 17.2),
+            (50.0, 5.0), (58.8, 17.2), (72.5, 11.0), (74.0, 26.0), (89.0, 27.5), (82.8, 41.2),
+        ],
+        _ => return None,
+    };
+    let mut pb = PathBuilder::new();
+    for (i, &(px, py)) in pts.iter().enumerate() {
+        let x = px * w / 100.0;
+        let y = py * h / 100.0;
+        if i == 0 {
+            pb.move_to(x, y);
+        } else {
+            pb.line_to(x, y);
+        }
+    }
+    pb.close();
+    pb.finish()
 }
 
 /// Render a `shape` layer with `geometry.kind == "paths"` via `resvg`.

@@ -14,7 +14,7 @@ mod text;
 mod woff;
 
 use crate::color::ColorContext;
-use crate::geometry::{build_shape_path, paint_shape, render_svg_paths};
+use crate::geometry::{build_shape_path, paint_shape, render_preset_svg, render_svg_paths};
 use crate::paint::{
     build_paint, decode_data_uri_pixmap, decode_png_pixmap, draw_fitted_pixmap,
     pixmap_to_straight_rgba,
@@ -336,11 +336,24 @@ impl OimDocument {
             }
             "shape" => {
                 if let Some(geom) = layer.get("geometry") {
-                    if geom.get("kind").and_then(Value::as_str) == Some("paths") {
-                        let fills = layer.get("fills").and_then(Value::as_array).map(Vec::as_slice);
-                        render_svg_paths(pixmap, geom, fills, colors, w, h, tf, opacity);
-                    } else if let Some(path) = build_shape_path(geom, layer.get("corners"), w, h) {
-                        paint_shape(pixmap, &path, layer, colors, w, h, tf, opacity);
+                    match geom.get("kind").and_then(Value::as_str) {
+                        Some("paths") => {
+                            let fills = layer.get("fills").and_then(Value::as_array).map(Vec::as_slice);
+                            render_svg_paths(pixmap, geom, fills, colors, w, h, tf, opacity);
+                        }
+                        Some("preset") => {
+                            let name = geom.get("name").and_then(Value::as_str).unwrap_or("rect");
+                            if !render_preset_svg(pixmap, name, layer, colors, w, h, tf, opacity)
+                                && let Some(path) = build_shape_path(geom, layer.get("corners"), w, h)
+                            {
+                                paint_shape(pixmap, &path, layer, colors, w, h, tf, opacity);
+                            }
+                        }
+                        _ => {
+                            if let Some(path) = build_shape_path(geom, layer.get("corners"), w, h) {
+                                paint_shape(pixmap, &path, layer, colors, w, h, tf, opacity);
+                            }
+                        }
                     }
                 }
             }
