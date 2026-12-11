@@ -143,6 +143,14 @@ pub fn apply_image_filters(pixmap: &mut Pixmap, filters: &Value, scale: f32) {
                         g = 1.0 - g;
                         b = 1.0 - b;
                     }
+                    "duotone" => {
+                        // Exact sRGB duotone matrix from @oim-media/scene/src/blocks/duotone.ts:
+                        // shadows = #1e1b4b (0.118, 0.106, 0.294), lights = #fbbf24 (0.984, 0.749, 0.141)
+                        let l = (0.33 * r + 0.33 * g + 0.33 * b).clamp(0.0, 1.0);
+                        r = 0.118 + (0.984 - 0.118) * l;
+                        g = 0.106 + (0.749 - 0.106) * l;
+                        b = 0.294 + (0.141 - 0.294) * l;
+                    }
                     _ => {}
                 }
             }

@@ -54,6 +54,12 @@ pub fn render_text_layer(
         return;
     }
 
+    // Parse inline `{mark}...{/mark}` spans into rich segments if `text.marks` is present
+    let marks_map = text_block.get("marks").and_then(Value::as_object);
+    let segments = parse_marked_segments(&text, marks_map);
+    let plain_text: String = segments.iter().map(|(s, _)| s.as_str()).collect();
+    text = plain_text;
+
     // Text transform
     if let Some(tr) = text_block.get("transform").and_then(Value::as_str) {
         text = match tr {
@@ -155,15 +161,34 @@ pub fn render_text_layer(
     buffer.set_wrap(font_system, Wrap::WordOrGlyph);
     buffer.set_size(font_system, Some(render_w as f32), Some(render_h as f32));
 
-    let attrs = Attrs::new()
+    let base_attrs = Attrs::new()
         .family(Family::Name(family_name))
         .weight(Weight(weight_num))
         .style(if italic { Style::Italic } else { Style::Normal })
         .color(cosmic_color);
 
-    buffer.set_text(font_system, &text, &attrs, Shaping::Advanced);
-    for line in buffer.lines.iter_mut() {
-        line.set_align(Some(align));
+    if marks_map.is_some() && segments.len() > 1 {
+        let rich: Vec<(&str, Attrs)> = segments
+            .iter()
+            .map(|(seg, mark_key)| {
+                let mut a = base_attrs.clone();
+                if let Some(mk) = mark_key
+                    && let Some(mobj) = marks_map.and_then(|m| m.get(mk))
+                    && let Some(cval) = mobj.get("color")
+                    && let Some(col) = colors.resolve_color(cval, layer_opacity)
+                {
+                    let u = col.to_color_u8();
+                    a = a.color(CosmicColor::rgba(u.red(), u.green(), u.blue(), u.alpha()));
+                }
+                (seg.as_str(), a)
+            })
+            .collect();
+        buffer.set_rich_text(font_system, rich, &base_attrs, Shaping::Advanced, Some(align));
+    } else {
+        buffer.set_text(font_system, &text, &base_attrs, Shaping::Advanced);
+        for line in buffer.lines.iter_mut() {
+            line.set_align(Some(align));
+        }
     }
     buffer.shape_until_scroll(font_system, false);
 
@@ -171,6 +196,72 @@ pub fn render_text_layer(
     let Some(mut local) = Pixmap::new(render_w, render_h) else {
         return;
     };
+
+    // Draw text-level highlight (`box` / `marker`) behind glyphs if enabled
+    if let Some(hl) = text_block.get("highlight")
+        && hl.get("enabled").and_then(Value::as_bool).unwrap_or(true)
+        && let Some(cval) = hl.get("color")
+        && let Some(hl_col) = colors.resolve_color(cval, layer_opacity)
+    {
+        let mut hp = tiny_skia::Paint::default();
+        hp.set_color(hl_col);
+        hp.anti_alias = true;
+        let is_marker = hl.get("style").and_then(Value::as_str) == Some("marker");
+        for run in buffer.layout_runs() {
+            let pad_x = font_size * scale * 0.18;
+            let top = if is_marker {
+                run.line_top + run.line_height * 0.45
+            } else {
+                run.line_top
+            };
+            let height = if is_marker {
+                run.line_height * 0.52
+            } else {
+                run.line_height
+            };
+            let x0 = run.glyphs.first().map_or(0.0, |g| g.x);
+            let x1 = run.glyphs.last().map_or(0.0, |g| g.x + g.w);
+            if x1 > x0
+                && let Some(rect) = Rect::from_xywh(
+                    (x0 - pad_x).max(0.0),
+                    top,
+                    (x1 - x0) + pad_x * 2.0,
+                    height,
+                )
+            {
+                let path = PathBuilder::from_rect(rect);
+                local.fill_path(&path, &hp, FillRule::Winding, Transform::identity(), None);
+            }
+        }
+    }
+
+    // Draw `decoration` (`underline` / `line-through`)
+    if let Some(dec) = text_block.get("decoration").and_then(Value::as_str)
+        && (dec.contains("underline") || dec.contains("line-through"))
+    {
+        let mut dp = tiny_skia::Paint::default();
+        dp.set_color(fill_color);
+        let thick = (font_size * scale * 0.08).max(1.5);
+        for run in buffer.layout_runs() {
+            let x0 = run.glyphs.first().map_or(0.0, |g| g.x);
+            let x1 = run.glyphs.last().map_or(0.0, |g| g.x + g.w);
+            if x1 <= x0 {
+                continue;
+            }
+            if dec.contains("underline") {
+                let y = run.line_y + font_size * scale * 0.12;
+                if let Some(rect) = Rect::from_xywh(x0, y, x1 - x0, thick) {
+                    local.fill_path(&PathBuilder::from_rect(rect), &dp, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+            if dec.contains("line-through") {
+                let y = run.line_y - font_size * scale * 0.3;
+                if let Some(rect) = Rect::from_xywh(x0, y, x1 - x0, thick) {
+                    local.fill_path(&PathBuilder::from_rect(rect), &dp, FillRule::Winding, Transform::identity(), None);
+                }
+            }
+        }
+    }
     let lw = local.width() as i32;
     let lh = local.height() as i32;
     let data = local.data_mut();
@@ -241,6 +332,43 @@ pub fn render_text_layer(
     let tf = transform.pre_scale(inv_scale, inv_scale);
     let paint = PixmapPaint::default();
     pixmap.draw_pixmap(0, 0, local.as_ref(), &paint, tf, None);
+}
+
+fn parse_marked_segments(
+    input: &str,
+    marks: Option<&serde_json::Map<String, Value>>,
+) -> Vec<(String, Option<String>)> {
+    let Some(marks) = marks else {
+        return vec![(input.to_string(), None)];
+    };
+    let mut out = Vec::new();
+    let mut rest = input;
+    while let Some(open) = rest.find('{') {
+        if open > 0 {
+            out.push((rest[..open].to_string(), None));
+        }
+        let after_open = &rest[open + 1..];
+        let Some(close_tag) = after_open.find('}') else {
+            out.push((rest[open..].to_string(), None));
+            return out;
+        };
+        let tag = &after_open[..close_tag];
+        let closing = format!("{{/{tag}}}");
+        let body_start = &after_open[close_tag + 1..];
+        if marks.contains_key(tag)
+            && let Some(end_idx) = body_start.find(&closing)
+        {
+            out.push((body_start[..end_idx].to_string(), Some(tag.to_string())));
+            rest = &body_start[end_idx + closing.len()..];
+            continue;
+        }
+        out.push((rest[open..open + 1 + close_tag + 1].to_string(), None));
+        rest = body_start;
+    }
+    if !rest.is_empty() {
+        out.push((rest.to_string(), None));
+    }
+    out
 }
 
 fn resolve_scalar_f32(val: &Value, lang: &str) -> Option<f32> {
