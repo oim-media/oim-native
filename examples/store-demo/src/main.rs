@@ -1,36 +1,33 @@
 // Copyright (c) 2026 Xue Studios LLC
 // SPDX-License-Identifier: Apache-2.0
 
-//! Cross-platform native PC store/launcher demo using `oim-render` + `eframe`/`egui`.
+//! Native PC OIM Viewer (`oim-render` + `eframe`/`egui`, zero WebView).
 //!
-//! Includes two tabs:
-//! - **Local Fixtures**: 3 bundled signed `.oim.png` cards rendered in a store grid.
-//! - **Public Library**: browses `https://library.oim.media/v1/showcase`, downloads any public
-//!   `.oim.png` once, verifies ECDSA offline, and renders it natively with live language switching.
+//! - **Main view:** focused viewer for the currently open `.oim.png` with live language & palette switching.
+//! - **Optional Library view:** masonry grid of public works from `https://library.oim.media/v1/showcase`
+//!   displaying every thumbnail at its real `aspect_ratio`, with search and pagination (`next_cursor`).
 
 use eframe::egui;
 use oim_render::{OimDocument, RenderOptions};
 use serde_json::Value;
+use std::collections::{HashMap, HashSet};
 use std::path::PathBuf;
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::time::Instant;
 
-const SHOWCASE_URL: &str = "https://library.oim.media/v1/showcase?limit=24";
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Tab {
-    Local,
-    Library,
-}
+const SHOWCASE_API: &str = "https://library.oim.media/v1/showcase?limit=24";
 
 #[derive(Clone)]
 struct LibraryItem {
+    id: String,
     title: String,
     category: String,
+    aspect_ratio: f32,
+    thumbnail_url: String,
     media_url: String,
 }
 
-struct CardEntry {
+struct ActiveWork {
     title: String,
     file_kb: usize,
     doc: OimDocument,
@@ -39,99 +36,156 @@ struct CardEntry {
 }
 
 enum BgEvent {
-    CatalogLoaded(Result<Vec<LibraryItem>, String>),
+    CatalogPage {
+        append: bool,
+        result: Result<(Vec<LibraryItem>, Option<String>), String>,
+    },
+    ThumbLoaded {
+        id: String,
+        rgba: Vec<u8>,
+        width: usize,
+        height: usize,
+    },
     WorkLoaded {
         title: String,
         result: Result<(Vec<u8>, OimDocument), String>,
     },
 }
 
-struct StoreDemoApp {
-    tab: Tab,
-    cards: Vec<CardEntry>,
+struct NativeViewerApp {
+    // Active viewer state
+    work: Option<ActiveWork>,
     selected_lang: String,
     selected_palette: Option<String>,
-    all_languages: Vec<String>,
-    total_render_ms: f32,
     dirty: bool,
+    loading_work: Option<String>,
+    error_banner: Option<String>,
 
-    // Public Library state
+    // Optional Library view (toggleable like viewer-desktop)
+    show_library: bool,
     library_items: Vec<LibraryItem>,
+    library_next_cursor: Option<String>,
     library_loading: bool,
-    library_error: Option<String>,
     library_filter: String,
-    active_library_card: Option<CardEntry>,
-    loading_work_title: Option<String>,
+    thumbs: HashMap<String, egui::TextureHandle>,
+    thumbs_requested: HashSet<String>,
+
     tx: Sender<BgEvent>,
     rx: Receiver<BgEvent>,
 }
 
-impl StoreDemoApp {
+impl NativeViewerApp {
     fn new() -> Self {
-        let fixtures = find_fixtures_dir();
-        let files = [
-            ("Mark Encyclopedia", "mark_card.oim.png"),
-            ("La Luz (10 languages)", "la-luz.oim.png"),
-            ("0-Request Benchmark", "bench_card.oim.png"),
-        ];
-
-        let mut cards = Vec::new();
-        let mut all_languages: Vec<String> = Vec::new();
-
-        for (title, fname) in files {
-            let path = fixtures.join(fname);
-            if let Ok(bytes) = std::fs::read(&path)
-                && let Ok(doc) = OimDocument::from_bytes(&bytes)
-            {
-                for lang in doc.languages() {
-                    if !all_languages.iter().any(|l| l.eq_ignore_ascii_case(lang)) {
-                        all_languages.push(lang.clone());
-                    }
-                }
-                cards.push(CardEntry {
-                    title: title.to_string(),
-                    file_kb: bytes.len().div_ceil(1024),
-                    doc,
-                    texture: None,
-                    last_render_ms: 0.0,
-                });
-            }
-        }
-
-        if all_languages.is_empty() {
-            all_languages.push("en".to_string());
-        }
-
         let (tx, rx) = mpsc::channel();
-        Self {
-            tab: Tab::Local,
-            cards,
+        let mut app = Self {
+            work: None,
             selected_lang: "es".to_string(),
             selected_palette: None,
-            all_languages,
-            total_render_ms: 0.0,
-            dirty: true,
+            dirty: false,
+            loading_work: None,
+            error_banner: None,
+            show_library: false,
             library_items: Vec::new(),
+            library_next_cursor: None,
             library_loading: false,
-            library_error: None,
             library_filter: String::new(),
-            active_library_card: None,
-            loading_work_title: None,
+            thumbs: HashMap::new(),
+            thumbs_requested: HashSet::new(),
             tx,
             rx,
+        };
+
+        // Open a bundled sample on startup so the viewer is immediately alive
+        let default_path = find_fixtures_dir().join("mark_card.oim.png");
+        if default_path.exists() {
+            app.open_local_path(&default_path);
+        }
+        app
+    }
+
+    fn open_local_path(&mut self, path: &std::path::Path) {
+        self.error_banner = None;
+        let title = path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("local.oim.png")
+            .to_string();
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let doc_res = OimDocument::from_bytes(&bytes)
+                    .or_else(|_| OimDocument::from_bytes_with_policy(&bytes, false));
+                match doc_res {
+                    Ok(doc) => self.set_active_work(title, bytes.len(), doc),
+                    Err(e) => self.error_banner = Some(format!("Failed to open {title}: {e}")),
+                }
+            }
+            Err(e) => self.error_banner = Some(format!("Failed to read {title}: {e}")),
         }
     }
 
-    fn fetch_catalog(&mut self, ctx: egui::Context) {
+    fn set_active_work(&mut self, title: String, byte_len: usize, doc: OimDocument) {
+        if !doc
+            .languages()
+            .iter()
+            .any(|l| l.eq_ignore_ascii_case(&self.selected_lang))
+            && let Some(first) = doc.languages().first()
+        {
+            self.selected_lang = first.clone();
+        }
+        self.work = Some(ActiveWork {
+            title,
+            file_kb: byte_len.div_ceil(1024),
+            doc,
+            texture: None,
+            last_render_ms: 0.0,
+        });
+        self.show_library = false;
+        self.dirty = true;
+    }
+
+    fn rerender_work(&mut self, ctx: &egui::Context) {
+        let Some(work) = self.work.as_mut() else {
+            self.dirty = false;
+            return;
+        };
+        let start = Instant::now();
+        let w = work.doc.width().min(1280);
+        let h = ((work.doc.height() as f32 / work.doc.width().max(1) as f32) * w as f32)
+            .round()
+            .max(1.0) as u32;
+        let opts = RenderOptions {
+            language: Some(self.selected_lang.clone()),
+            palette: self.selected_palette.clone(),
+            width: Some(w),
+            height: Some(h),
+        };
+        if let Ok(rendered) = work.doc.render(&opts) {
+            work.last_render_ms = start.elapsed().as_secs_f32() * 1000.0;
+            let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                [rendered.width as usize, rendered.height as usize],
+                &rendered.rgba,
+            );
+            let tex = ctx.load_texture("oim-viewer-main", color_img, egui::TextureOptions::LINEAR);
+            work.texture = Some(tex);
+        }
+        self.dirty = false;
+    }
+
+    fn fetch_catalog(&mut self, cursor: Option<String>, ctx: egui::Context) {
         if self.library_loading {
             return;
         }
         self.library_loading = true;
-        self.library_error = None;
+        self.error_banner = None;
+        let append = cursor.is_some();
         let tx = self.tx.clone();
+        let url = match cursor {
+            Some(c) => format!("{SHOWCASE_API}&cursor={c}"),
+            None => SHOWCASE_API.to_string(),
+        };
         std::thread::spawn(move || {
-            let res = (|| -> Result<Vec<LibraryItem>, String> {
-                let mut resp = ureq::get(SHOWCASE_URL)
+            let result = (|| -> Result<(Vec<LibraryItem>, Option<String>), String> {
+                let mut resp = ureq::get(&url)
                     .call()
                     .map_err(|e| format!("HTTP error: {e}"))?;
                 let body = resp
@@ -140,6 +194,10 @@ impl StoreDemoApp {
                     .map_err(|e| format!("Read error: {e}"))?;
                 let json: Value =
                     serde_json::from_str(&body).map_err(|e| format!("JSON error: {e}"))?;
+                let next_cursor = json
+                    .get("next_cursor")
+                    .and_then(Value::as_str)
+                    .map(ToString::to_string);
                 let items = json
                     .get("items")
                     .and_then(Value::as_array)
@@ -147,6 +205,7 @@ impl StoreDemoApp {
                         arr.iter()
                             .filter(|it| it.get("type").and_then(Value::as_str) == Some("image"))
                             .filter_map(|it| {
+                                let id = it.get("id")?.as_str()?.to_string();
                                 let title = it
                                     .get("title")
                                     .and_then(Value::as_str)
@@ -157,26 +216,72 @@ impl StoreDemoApp {
                                     .and_then(Value::as_str)
                                     .unwrap_or("")
                                     .to_string();
+                                let aspect_ratio = it
+                                    .get("aspect_ratio")
+                                    .and_then(Value::as_str)
+                                    .and_then(parse_aspect_ratio)
+                                    .unwrap_or(1.0);
+                                let thumbnail_url = it
+                                    .get("thumbnail_url")
+                                    .and_then(Value::as_str)
+                                    .unwrap_or("")
+                                    .to_string();
                                 let media_url = it.get("media_url")?.as_str()?.to_string();
                                 Some(LibraryItem {
+                                    id,
                                     title,
                                     category,
+                                    aspect_ratio,
+                                    thumbnail_url,
                                     media_url,
                                 })
                             })
                             .collect()
                     })
                     .unwrap_or_default();
-                Ok(items)
+                Ok((items, next_cursor))
             })();
-            let _ = tx.send(BgEvent::CatalogLoaded(res));
+            let _ = tx.send(BgEvent::CatalogPage { append, result });
             ctx.request_repaint();
         });
     }
 
-    fn load_library_item(&mut self, item: &LibraryItem, ctx: egui::Context) {
-        self.loading_work_title = Some(item.title.clone());
-        self.library_error = None;
+    fn request_thumbnail(&mut self, item: &LibraryItem, ctx: egui::Context) {
+        if item.thumbnail_url.is_empty()
+            || self.thumbs.contains_key(&item.id)
+            || !self.thumbs_requested.insert(item.id.clone())
+        {
+            return;
+        }
+        let tx = self.tx.clone();
+        let id = item.id.clone();
+        let url = item.thumbnail_url.clone();
+        std::thread::spawn(move || {
+            if let Ok(mut resp) = ureq::get(&url).call()
+                && let Ok(bytes) = resp
+                    .body_mut()
+                    .with_config()
+                    .limit(10 * 1024 * 1024)
+                    .read_to_vec()
+                && let Ok(img) = image::load_from_memory(&bytes)
+            {
+                let rgba_img = img.to_rgba8();
+                let (w, h) = rgba_img.dimensions();
+                let _ = tx.send(BgEvent::ThumbLoaded {
+                    id,
+                    rgba: rgba_img.into_raw(),
+                    width: w as usize,
+                    height: h as usize,
+                });
+                ctx.request_repaint();
+            }
+        });
+    }
+
+    fn open_library_item(&mut self, item: &LibraryItem, ctx: egui::Context) {
+        self.loading_work = Some(item.title.clone());
+        self.show_library = false;
+        self.error_banner = None;
         let tx = self.tx.clone();
         let url = item.media_url.clone();
         let title = item.title.clone();
@@ -190,8 +295,7 @@ impl StoreDemoApp {
                     .with_config()
                     .limit(25 * 1024 * 1024)
                     .read_to_vec()
-                    .map_err(|e| format!("Body read failed: {e}"))?;
-                // Open with security policy (or fallback to unverified if a legacy/unsigned work)
+                    .map_err(|e| format!("Read failed: {e}"))?;
                 let doc = OimDocument::from_bytes(&bytes)
                     .or_else(|_| OimDocument::from_bytes_with_policy(&bytes, false))
                     .map_err(|e| format!("OIM decode failed: {e}"))?;
@@ -202,327 +306,339 @@ impl StoreDemoApp {
         });
     }
 
-    fn poll_bg(&mut self) {
+    fn poll_bg(&mut self, ctx: &egui::Context) {
         while let Ok(ev) = self.rx.try_recv() {
             match ev {
-                BgEvent::CatalogLoaded(Ok(items)) => {
+                BgEvent::CatalogPage { append, result } => {
                     self.library_loading = false;
-                    self.library_items = items;
+                    match result {
+                        Ok((items, next)) => {
+                            if append {
+                                self.library_items.extend(items);
+                            } else {
+                                self.library_items = items;
+                            }
+                            self.library_next_cursor = next;
+                        }
+                        Err(e) => self.error_banner = Some(e),
+                    }
                 }
-                BgEvent::CatalogLoaded(Err(e)) => {
-                    self.library_loading = false;
-                    self.library_error = Some(e);
+                BgEvent::ThumbLoaded {
+                    id,
+                    rgba,
+                    width,
+                    height,
+                } => {
+                    let img = egui::ColorImage::from_rgba_unmultiplied([width, height], &rgba);
+                    let tex = ctx.load_texture(
+                        format!("thumb-{id}"),
+                        img,
+                        egui::TextureOptions::LINEAR,
+                    );
+                    self.thumbs.insert(id, tex);
                 }
                 BgEvent::WorkLoaded { title, result } => {
-                    self.loading_work_title = None;
+                    self.loading_work = None;
                     match result {
-                        Ok((bytes, doc)) => {
-                            for lang in doc.languages() {
-                                if !self
-                                    .all_languages
-                                    .iter()
-                                    .any(|l| l.eq_ignore_ascii_case(lang))
-                                {
-                                    self.all_languages.push(lang.clone());
-                                }
-                            }
-                            self.active_library_card = Some(CardEntry {
-                                title,
-                                file_kb: bytes.len().div_ceil(1024),
-                                doc,
-                                texture: None,
-                                last_render_ms: 0.0,
-                            });
-                            self.dirty = true;
-                        }
-                        Err(e) => {
-                            self.library_error = Some(e);
-                        }
+                        Ok((bytes, doc)) => self.set_active_work(title, bytes.len(), doc),
+                        Err(e) => self.error_banner = Some(e),
                     }
                 }
             }
         }
-    }
-
-    fn render_card(
-        card: &mut CardEntry,
-        tex_name: &str,
-        lang: &str,
-        palette: &Option<String>,
-        max_w: u32,
-        ctx: &egui::Context,
-    ) -> f32 {
-        let start = Instant::now();
-        let w = card.doc.width().min(max_w);
-        let h = ((card.doc.height() as f32 / card.doc.width().max(1) as f32) * w as f32)
-            .round()
-            .max(1.0) as u32;
-        let opts = RenderOptions {
-            language: Some(lang.to_string()),
-            palette: palette.clone(),
-            width: Some(w),
-            height: Some(h),
-        };
-        if let Ok(rendered) = card.doc.render(&opts) {
-            let elapsed = start.elapsed().as_secs_f32() * 1000.0;
-            card.last_render_ms = elapsed;
-            let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                [rendered.width as usize, rendered.height as usize],
-                &rendered.rgba,
-            );
-            let tex = ctx.load_texture(tex_name, color_img, egui::TextureOptions::LINEAR);
-            card.texture = Some(tex);
-            return elapsed;
-        }
-        0.0
-    }
-
-    fn rerender_visible(&mut self, ctx: &egui::Context) {
-        let mut total = 0.0f32;
-        match self.tab {
-            Tab::Local => {
-                for (idx, card) in self.cards.iter_mut().enumerate() {
-                    total += Self::render_card(
-                        card,
-                        &format!("oim-card-{idx}"),
-                        &self.selected_lang,
-                        &self.selected_palette,
-                        640,
-                        ctx,
-                    );
-                }
-            }
-            Tab::Library => {
-                if let Some(card) = self.active_library_card.as_mut() {
-                    total += Self::render_card(
-                        card,
-                        "oim-library-active",
-                        &self.selected_lang,
-                        &self.selected_palette,
-                        900,
-                        ctx,
-                    );
-                }
-            }
-        }
-        self.total_render_ms = total;
-        self.dirty = false;
     }
 }
 
-impl eframe::App for StoreDemoApp {
+impl eframe::App for NativeViewerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
-        self.poll_bg();
+        self.poll_bg(ctx);
         if self.dirty {
-            self.rerender_visible(ctx);
+            self.rerender_work(ctx);
         }
 
-        egui::TopBottomPanel::top("launcher_bar").show(ctx, |ui| {
+        // Handle drag & drop of .oim.png files onto the native viewer window
+        let dropped: Vec<PathBuf> = ctx.input(|i| {
+            i.raw
+                .dropped_files
+                .iter()
+                .filter_map(|f| f.path.clone())
+                .collect()
+        });
+        if let Some(first) = dropped.first() {
+            self.open_local_path(first);
+        }
+
+        // Top toolbar (minimal, Tauri-viewer style)
+        egui::TopBottomPanel::top("viewer_toolbar").show(ctx, |ui| {
             ui.add_space(6.0);
             ui.horizontal_wrapped(|ui| {
-                ui.heading("OIM Native Store");
+                ui.strong("OIM Native Viewer");
                 ui.separator();
-                if ui
-                    .selectable_label(self.tab == Tab::Local, "Local Fixtures")
-                    .clicked()
+
+                if ui.button("Open File...").clicked()
+                    && let Some(path) = rfd::FileDialog::new()
+                        .add_filter("OIM Image", &["png", "oim"])
+                        .pick_file()
                 {
-                    self.tab = Tab::Local;
-                    self.dirty = true;
+                    self.open_local_path(&path);
                 }
-                if ui
-                    .selectable_label(self.tab == Tab::Library, "Public Library")
-                    .clicked()
-                {
-                    self.tab = Tab::Library;
-                    if self.library_items.is_empty() && !self.library_loading {
-                        self.fetch_catalog(ctx.clone());
-                    }
-                    self.dirty = true;
-                }
-                ui.separator();
-                ui.label("Lang:");
-                for lang in &self.all_languages {
-                    let active = self.selected_lang.eq_ignore_ascii_case(lang);
-                    if ui
-                        .selectable_label(active, lang.to_uppercase())
-                        .clicked()
-                        && !active
-                    {
-                        self.selected_lang = lang.clone();
-                        self.dirty = true;
+
+                let lib_btn = ui.selectable_label(self.show_library, "Library");
+                if lib_btn.clicked() {
+                    self.show_library = !self.show_library;
+                    if self.show_library && self.library_items.is_empty() && !self.library_loading {
+                        self.fetch_catalog(None, ctx.clone());
                     }
                 }
-                ui.separator();
-                ui.label("Palette:");
-                for (label, val) in [
-                    ("Default", None),
-                    ("Light", Some("light".to_string())),
-                    ("Dark", Some("dark".to_string())),
-                ] {
-                    let active = self.selected_palette == val;
-                    if ui.selectable_label(active, label).clicked() && !active {
-                        self.selected_palette = val;
-                        self.dirty = true;
+
+                if !self.show_library
+                    && let Some(work) = &self.work
+                {
+                    ui.separator();
+                    let langs: Vec<String> = work.doc.languages().to_vec();
+                    for lang in &langs {
+                        let active = self.selected_lang.eq_ignore_ascii_case(lang);
+                        if ui.selectable_label(active, lang.to_uppercase()).clicked() && !active {
+                            self.selected_lang = lang.clone();
+                            self.dirty = true;
+                        }
+                    }
+
+                    ui.separator();
+                    for (label, val) in [
+                        ("Auto", None),
+                        ("Light", Some("light".to_string())),
+                        ("Dark", Some("dark".to_string())),
+                    ] {
+                        let active = self.selected_palette == val;
+                        if ui.selectable_label(active, label).clicked() && !active {
+                            self.selected_palette = val;
+                            self.dirty = true;
+                        }
                     }
                 }
             });
             ui.add_space(4.0);
         });
 
-        egui::TopBottomPanel::bottom("metrics_bar").show(ctx, |ui| {
+        // Bottom status bar
+        egui::TopBottomPanel::bottom("viewer_status").show(ctx, |ui| {
             ui.horizontal(|ui| {
-                ui.label(format!(
-                    "Pure Rust + RGBA8 GPU textures (0 WebView) | Render: {:.1} ms",
-                    self.total_render_ms
-                ));
+                if let Some(err) = &self.error_banner {
+                    ui.colored_label(egui::Color32::LIGHT_RED, err);
+                } else if let Some(title) = &self.loading_work {
+                    ui.label(format!("Downloading & verifying '{title}'..."));
+                } else if self.show_library {
+                    ui.label(format!(
+                        "Public Library (library.oim.media) · {} works loaded",
+                        self.library_items.len()
+                    ));
+                } else if let Some(work) = &self.work {
+                    ui.label(format!(
+                        "{} · {}×{} · {} KB · {:?} · {:.1} ms (0 WebView)",
+                        work.title,
+                        work.doc.width(),
+                        work.doc.height(),
+                        work.file_kb,
+                        work.doc.security_status(),
+                        work.last_render_ms
+                    ));
+                } else {
+                    ui.label("Drop an .oim.png file here, click Open File, or browse Library.");
+                }
             });
         });
 
-        match self.tab {
-            Tab::Local => {
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    egui::ScrollArea::vertical().show(ui, |ui| {
-                        ui.add_space(8.0);
-                        ui.columns(self.cards.len().clamp(1, 3), |cols| {
-                            for (i, card) in self.cards.iter().enumerate() {
-                                let col = &mut cols[i % cols.len()];
-                                draw_card_panel(col, card);
-                            }
-                        });
-                    });
-                });
+        // Main canvas: either optional Library masonry grid or focused Viewer
+        egui::CentralPanel::default().show(ctx, |ui| {
+            if self.show_library {
+                self.draw_library_grid(ui, ctx);
+            } else {
+                self.draw_viewer_canvas(ui);
             }
-            Tab::Library => {
-                let mut clicked_item: Option<LibraryItem> = None;
-                egui::SidePanel::left("library_list")
-                    .default_width(300.0)
-                    .show(ctx, |ui| {
-                        ui.add_space(6.0);
-                        ui.horizontal(|ui| {
-                            ui.strong("library.oim.media");
-                            if ui.button("Refresh").clicked() {
-                                self.fetch_catalog(ctx.clone());
-                            }
-                        });
-                        ui.add(
-                            egui::TextEdit::singleline(&mut self.library_filter)
-                                .hint_text("Filter works..."),
-                        );
-                        ui.separator();
-                        if self.library_loading {
-                            ui.label("Loading public catalog...");
-                        }
-                        if let Some(err) = &self.library_error {
-                            ui.colored_label(egui::Color32::LIGHT_RED, err);
-                        }
-                        let q = self.library_filter.to_lowercase();
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            for item in &self.library_items {
-                                if !q.is_empty()
-                                    && !item.title.to_lowercase().contains(&q)
-                                    && !item.category.to_lowercase().contains(&q)
-                                {
-                                    continue;
+        });
+    }
+}
+
+impl NativeViewerApp {
+    fn draw_viewer_canvas(&self, ui: &mut egui::Ui) {
+        if let Some(title) = &self.loading_work {
+            ui.centered_and_justified(|ui| {
+                ui.heading(format!("Loading '{title}'..."));
+            });
+            return;
+        }
+        let Some(work) = &self.work else {
+            ui.centered_and_justified(|ui| {
+                ui.label("Drop an .oim.png file here or click Library.");
+            });
+            return;
+        };
+        let Some(tex) = &work.texture else {
+            return;
+        };
+
+        let avail = ui.available_size();
+        let pad = 16.0;
+        let max_w = (avail.x - pad * 2.0).max(64.0);
+        let max_h = (avail.y - pad * 2.0).max(64.0);
+        let tex_size = tex.size_vec2();
+        let scale = (max_w / tex_size.x).min(max_h / tex_size.y);
+        let draw_size = egui::vec2(tex_size.x * scale, tex_size.y * scale);
+
+        ui.centered_and_justified(|ui| {
+            ui.add(
+                egui::Image::new(tex)
+                    .fit_to_exact_size(draw_size)
+                    .corner_radius(6.0),
+            );
+        });
+    }
+
+    fn draw_library_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+        ui.horizontal(|ui| {
+            ui.add(
+                egui::TextEdit::singleline(&mut self.library_filter)
+                    .desired_width(280.0)
+                    .hint_text("Search public OIM library..."),
+            );
+            if ui.button("Refresh").clicked() {
+                self.library_items.clear();
+                self.library_next_cursor = None;
+                self.fetch_catalog(None, ctx.clone());
+            }
+            if self.library_loading {
+                ui.spinner();
+            }
+        });
+        ui.add_space(8.0);
+
+        let q = self.library_filter.to_lowercase();
+        let filtered: Vec<LibraryItem> = self
+            .library_items
+            .iter()
+            .filter(|it| {
+                q.is_empty()
+                    || it.title.to_lowercase().contains(&q)
+                    || it.category.to_lowercase().contains(&q)
+            })
+            .cloned()
+            .collect();
+
+        // Trigger background thumbnail loads for visible catalog items
+        for item in &filtered {
+            self.request_thumbnail(item, ctx.clone());
+        }
+
+        // Adaptive masonry columns based on window width
+        let avail_w = ui.available_width();
+        let num_cols = ((avail_w / 240.0).floor() as usize).clamp(2, 5);
+
+        // Balance items across columns using each item's real aspect ratio (shortest-column masonry)
+        let mut col_heights = vec![0.0f32; num_cols];
+        let mut cols_items: Vec<Vec<LibraryItem>> = vec![Vec::new(); num_cols];
+        for item in filtered {
+            let best_col = col_heights
+                .iter()
+                .enumerate()
+                .min_by(|a, b| a.1.total_cmp(b.1))
+                .map_or(0, |(idx, _)| idx);
+            let inv_ar = (1.0 / item.aspect_ratio.clamp(0.4, 2.5)) + 0.18;
+            col_heights[best_col] += inv_ar;
+            cols_items[best_col].push(item);
+        }
+
+        let mut clicked: Option<LibraryItem> = None;
+        egui::ScrollArea::vertical().show(ui, |ui| {
+            ui.columns(num_cols, |cols| {
+                for (col_idx, col_ui) in cols.iter_mut().enumerate() {
+                    for item in &cols_items[col_idx] {
+                        let card_w = (col_ui.available_width() - 4.0).max(120.0);
+                        let card_h = (card_w / item.aspect_ratio.clamp(0.4, 2.5)).clamp(90.0, 420.0);
+
+                        egui::Frame::group(col_ui.style())
+                            .inner_margin(6.0)
+                            .corner_radius(8.0)
+                            .show(col_ui, |ui| {
+                                let img_resp = if let Some(tex) = self.thumbs.get(&item.id) {
+                                    ui.add(
+                                        egui::Image::new(tex)
+                                            .fit_to_exact_size(egui::vec2(card_w - 12.0, card_h))
+                                            .corner_radius(5.0)
+                                            .sense(egui::Sense::click()),
+                                    )
+                                } else {
+                                    let (rect, resp) = ui.allocate_exact_size(
+                                        egui::vec2(card_w - 12.0, card_h),
+                                        egui::Sense::click(),
+                                    );
+                                    ui.painter().rect_filled(
+                                        rect,
+                                        5.0,
+                                        egui::Color32::from_rgb(30, 33, 40),
+                                    );
+                                    resp
+                                };
+
+                                ui.add_space(4.0);
+                                let title_resp = ui.add(
+                                    egui::Label::new(egui::RichText::new(&item.title).strong())
+                                        .truncate()
+                                        .sense(egui::Sense::click()),
+                                );
+                                if !item.category.is_empty() {
+                                    ui.small(&item.category);
                                 }
-                                let resp = ui.group(|ui| {
-                                    ui.set_width(ui.available_width());
-                                    ui.strong(&item.title);
-                                    if !item.category.is_empty() {
-                                        ui.small(&item.category);
-                                    }
-                                    if ui.button("Open in Native Renderer").clicked() {
-                                        clicked_item = Some(item.clone());
-                                    }
-                                });
-                                let _ = resp;
-                            }
-                        });
-                    });
-
-                if let Some(item) = clicked_item {
-                    self.load_library_item(&item, ctx.clone());
+                                if img_resp.clicked() || title_resp.clicked() {
+                                    clicked = Some(item.clone());
+                                }
+                            });
+                        col_ui.add_space(8.0);
+                    }
                 }
+            });
 
-                egui::CentralPanel::default().show(ctx, |ui| {
-                    if let Some(title) = &self.loading_work_title {
-                        ui.centered_and_justified(|ui| {
-                            ui.heading(format!("Downloading & verifying '{title}'..."));
-                        });
-                    } else if let Some(card) = &self.active_library_card {
-                        egui::ScrollArea::vertical().show(ui, |ui| {
-                            draw_card_panel(ui, card);
-                        });
-                    } else {
-                        ui.centered_and_justified(|ui| {
-                            ui.label(
-                                "Select any public .oim.png from library.oim.media on the left to test native parity.",
-                            );
-                        });
+            if let Some(next) = self.library_next_cursor.clone() {
+                ui.add_space(8.0);
+                ui.centered_and_justified(|ui| {
+                    if ui.button("Load more").clicked() {
+                        self.fetch_catalog(Some(next), ctx.clone());
                     }
                 });
             }
+        });
+
+        if let Some(item) = clicked {
+            self.open_library_item(&item, ctx.clone());
         }
     }
 }
 
-fn draw_card_panel(ui: &mut egui::Ui, card: &CardEntry) {
-    egui::Frame::group(ui.style())
-        .inner_margin(10.0)
-        .corner_radius(8.0)
-        .show(ui, |ui| {
-            ui.strong(&card.title);
-            ui.add_space(6.0);
-            if let Some(tex) = &card.texture {
-                let avail_w = ui.available_width().clamp(120.0, 680.0);
-                let aspect = tex.size_vec2().y / tex.size_vec2().x.max(1.0);
-                let max_h = 560.0;
-                let (w, h) = if avail_w * aspect > max_h {
-                    (max_h / aspect, max_h)
-                } else {
-                    (avail_w, avail_w * aspect)
-                };
-                ui.add(
-                    egui::Image::new(tex)
-                        .fit_to_exact_size(egui::vec2(w, h))
-                        .corner_radius(6.0),
-                );
-            }
-            ui.add_space(8.0);
-            ui.monospace(format!(
-                "{}x{} · {} KB · {:.1} ms",
-                card.doc.width(),
-                card.doc.height(),
-                card.file_kb,
-                card.last_render_ms
-            ));
-            ui.small(format!(
-                "Security: {:?} | Re-edit: {:?}",
-                card.doc.security_status(),
-                card.doc.reedit_permission()
-            ));
-            ui.small(format!(
-                "Languages ({}): {}",
-                card.doc.languages().len(),
-                card.doc.languages().join(", ")
-            ));
-        });
+fn parse_aspect_ratio(s: &str) -> Option<f32> {
+    let (a, b) = s.split_once('/').or_else(|| s.split_once(':'))?;
+    let w: f32 = a.trim().parse().ok()?;
+    let h: f32 = b.trim().parse().ok()?;
+    if w > 0.0 && h > 0.0 {
+        Some(w / h)
+    } else {
+        None
+    }
 }
 
 fn find_fixtures_dir() -> PathBuf {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    manifest.join("../../tests/fixtures")
+    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures")
 }
 
 fn main() -> eframe::Result<()> {
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
-            .with_inner_size([1200.0, 740.0])
-            .with_title("OIM Native Store Demo — Pure Rust (Zero WebView)"),
+            .with_inner_size([1160.0, 760.0])
+            .with_title("OIM Native Viewer — Pure Rust (Zero WebView)"),
         ..Default::default()
     };
     eframe::run_native(
-        "OIM Native Store Demo",
+        "OIM Native Viewer",
         options,
-        Box::new(|_cc| Ok(Box::new(StoreDemoApp::new()))),
+        Box::new(|_cc| Ok(Box::new(NativeViewerApp::new()))),
     )
 }
