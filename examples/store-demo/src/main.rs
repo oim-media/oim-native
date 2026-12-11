@@ -77,7 +77,7 @@ struct NativeViewerApp {
 impl NativeViewerApp {
     fn new() -> Self {
         let (tx, rx) = mpsc::channel();
-        let mut app = Self {
+        Self {
             work: None,
             selected_lang: "es".to_string(),
             selected_palette: None,
@@ -93,14 +93,7 @@ impl NativeViewerApp {
             thumbs_requested: HashSet::new(),
             tx,
             rx,
-        };
-
-        // Open a bundled sample on startup so the viewer is immediately alive
-        let default_path = find_fixtures_dir().join("mark_card.oim.png");
-        if default_path.exists() {
-            app.open_local_path(&default_path);
         }
-        app
     }
 
     fn open_local_path(&mut self, path: &std::path::Path) {
@@ -394,28 +387,49 @@ impl eframe::App for NativeViewerApp {
                 if !self.show_library
                     && let Some(work) = &self.work
                 {
-                    ui.separator();
                     let langs: Vec<String> = work.doc.languages().to_vec();
-                    for lang in &langs {
-                        let active = self.selected_lang.eq_ignore_ascii_case(lang);
-                        if ui.selectable_label(active, lang.to_uppercase()).clicked() && !active {
-                            self.selected_lang = lang.clone();
-                            self.dirty = true;
-                        }
+                    if !langs.is_empty() {
+                        ui.separator();
+                        egui::ComboBox::from_id_salt("oim_lang_popup")
+                            .width(72.0)
+                            .selected_text(self.selected_lang.to_uppercase())
+                            .show_ui(ui, |ui| {
+                                for lang in &langs {
+                                    let active = self.selected_lang.eq_ignore_ascii_case(lang);
+                                    if ui
+                                        .selectable_label(active, lang.to_uppercase())
+                                        .clicked()
+                                        && !active
+                                    {
+                                        self.selected_lang = lang.clone();
+                                        self.dirty = true;
+                                    }
+                                }
+                            });
                     }
 
                     ui.separator();
-                    for (label, val) in [
-                        ("Auto", None),
-                        ("Light", Some("light".to_string())),
-                        ("Dark", Some("dark".to_string())),
-                    ] {
-                        let active = self.selected_palette == val;
-                        if ui.selectable_label(active, label).clicked() && !active {
-                            self.selected_palette = val;
-                            self.dirty = true;
-                        }
-                    }
+                    let palette_label = match self.selected_palette.as_deref() {
+                        Some("light") => "Light",
+                        Some("dark") => "Dark",
+                        _ => "Auto",
+                    };
+                    egui::ComboBox::from_id_salt("oim_palette_popup")
+                        .width(76.0)
+                        .selected_text(palette_label)
+                        .show_ui(ui, |ui| {
+                            for (label, val) in [
+                                ("Auto", None),
+                                ("Light", Some("light".to_string())),
+                                ("Dark", Some("dark".to_string())),
+                            ] {
+                                let active = self.selected_palette == val;
+                                if ui.selectable_label(active, label).clicked() && !active {
+                                    self.selected_palette = val;
+                                    self.dirty = true;
+                                }
+                            }
+                        });
                 }
             });
             ui.add_space(4.0);
@@ -623,10 +637,6 @@ fn parse_aspect_ratio(s: &str) -> Option<f32> {
     } else {
         None
     }
-}
-
-fn find_fixtures_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures")
 }
 
 fn main() -> eframe::Result<()> {
