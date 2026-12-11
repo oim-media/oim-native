@@ -19,30 +19,57 @@ impl ColorContext {
             mode: requested_palette.map(|s| s.to_string()),
         };
 
-        // OIM 2.0 `variables` block: { mode?, modes?: { dark: {...}, light: {...} }, values?: {...} }
+        // OIM 2.0 `variables` block:
+        // { defaults?: { palette?: "dark" }, modes?: { palette?: ["dark","light"] },
+        //   values?: { "surface": { "dark": "#18181b", "light": "#fafafa" } } }
         if let Some(vars) = meta.get("variables").and_then(Value::as_object) {
-            if let Some(defaults) = vars.get("values").and_then(Value::as_object) {
-                for (k, v) in defaults {
-                    if let Some(s) = v.as_str() {
-                        ctx.vars.insert(k.clone(), s.to_string());
-                    }
-                }
-            }
-            if let Some(modes) = vars.get("modes").and_then(Value::as_object) {
-                let mode_key = requested_palette
-                    .filter(|p| modes.contains_key(*p))
-                    .or_else(|| vars.get("defaultMode").and_then(Value::as_str))
-                    .or_else(|| modes.contains_key("light").then_some("light"))
-                    .or_else(|| modes.keys().next().map(String::as_str));
+            let palette_modes = vars
+                .get("modes")
+                .and_then(|m| m.get("palette"))
+                .and_then(Value::as_array);
+            let default_pal = vars
+                .get("defaults")
+                .and_then(|d| d.get("palette"))
+                .and_then(Value::as_str)
+                .or_else(|| vars.get("defaultMode").and_then(Value::as_str));
 
-                if let Some(mk) = mode_key {
-                    ctx.mode = Some(mk.to_string());
-                    if let Some(mode_map) = modes.get(mk).and_then(Value::as_object) {
-                        for (k, v) in mode_map {
-                            if let Some(s) = v.as_str() {
-                                ctx.vars.insert(k.clone(), s.to_string());
+            let has_light_and_dark = palette_modes.is_some_and(|arr| {
+                arr.iter().any(|v| v.as_str() == Some("light"))
+                    && arr.iter().any(|v| v.as_str() == Some("dark"))
+            });
+
+            let active_pal = requested_palette
+                .filter(|p| {
+                    palette_modes
+                        .is_none_or(|arr| arr.iter().any(|v| v.as_str() == Some(*p)))
+                })
+                .or(if has_light_and_dark { Some("light") } else { None })
+                .or(default_pal)
+                .or_else(|| {
+                    palette_modes
+                        .and_then(|arr| arr.first())
+                        .and_then(Value::as_str)
+                });
+
+            if let Some(ap) = active_pal {
+                ctx.mode = Some(ap.to_string());
+            }
+
+            if let Some(values) = vars.get("values").and_then(Value::as_object) {
+                for (var_name, val) in values {
+                    match val {
+                        Value::String(s) => {
+                            ctx.vars.insert(var_name.clone(), s.clone());
+                        }
+                        Value::Object(mode_map) => {
+                            let resolved = active_pal
+                                .and_then(|p| mode_map.get(p).and_then(Value::as_str))
+                                .or_else(|| mode_map.values().next().and_then(Value::as_str));
+                            if let Some(s) = resolved {
+                                ctx.vars.insert(var_name.clone(), s.to_string());
                             }
                         }
+                        _ => {}
                     }
                 }
             }

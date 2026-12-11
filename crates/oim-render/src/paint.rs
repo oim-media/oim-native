@@ -6,9 +6,24 @@ use base64::Engine as _;
 use serde_json::Value;
 use std::io::Cursor;
 use tiny_skia::{
-    Color, FilterQuality, GradientStop, LinearGradient, Paint, Pattern, Pixmap, PixmapPaint, Point,
-    RadialGradient, SpreadMode, Transform,
+    BlendMode, Color, FilterQuality, GradientStop, LinearGradient, Paint, Pattern, Pixmap,
+    PixmapPaint, Point, RadialGradient, SpreadMode, Transform,
 };
+
+/// Map OIM 2.0 `blend` string to `tiny_skia::BlendMode`.
+pub fn parse_blend_mode(blend: Option<&str>) -> BlendMode {
+    match blend {
+        Some("multiply") => BlendMode::Multiply,
+        Some("screen") => BlendMode::Screen,
+        Some("overlay") => BlendMode::Overlay,
+        Some("darken") => BlendMode::Darken,
+        Some("lighten") => BlendMode::Lighten,
+        Some("color-dodge") => BlendMode::ColorDodge,
+        Some("color-burn") => BlendMode::ColorBurn,
+        Some("difference") => BlendMode::Difference,
+        _ => BlendMode::SourceOver,
+    }
+}
 
 /// Decode raw PNG bytes into a premultiplied `tiny_skia::Pixmap`.
 pub fn decode_png_pixmap(bytes: &[u8]) -> Option<Pixmap> {
@@ -233,15 +248,19 @@ pub fn build_paint<'a>(
     }
 }
 
-/// Draw a source pixmap into `dst` inside `(0..w, 0..h)` with the given `fit` mode (`contain`, `cover`, `fill`).
-pub fn draw_fitted_pixmap(
+/// Draw a source pixmap into `dst` inside `(0..w, 0..h)` with the given `fit` mode (`contain`, `cover`, `fill`) and optional flip.
+#[allow(clippy::too_many_arguments)]
+pub fn draw_fitted_pixmap_ex(
     dst: &mut Pixmap,
     src: &Pixmap,
     w: f32,
     h: f32,
     fit: &str,
+    flip_x: bool,
+    flip_y: bool,
     transform: Transform,
     opacity: f32,
+    blend_mode: BlendMode,
 ) {
     let sw = src.width() as f32;
     let sh = src.height() as f32;
@@ -264,16 +283,45 @@ pub fn draw_fitted_pixmap(
     let dx = (w - sw * sx) * 0.5;
     let dy = (h - sh * sy) * 0.5;
 
-    let img_tf = transform
-        .pre_translate(dx, dy)
-        .pre_scale(sx, sy);
+    let mut img_tf = transform;
+    if flip_x {
+        img_tf = img_tf.pre_translate(w, 0.0).pre_scale(-1.0, 1.0);
+    }
+    if flip_y {
+        img_tf = img_tf.pre_translate(0.0, h).pre_scale(1.0, -1.0);
+    }
+    img_tf = img_tf.pre_translate(dx, dy).pre_scale(sx, sy);
 
     let paint = PixmapPaint {
         opacity: opacity.clamp(0.0, 1.0),
+        blend_mode,
         quality: FilterQuality::Bicubic,
-        ..PixmapPaint::default()
     };
     dst.draw_pixmap(0, 0, src.as_ref(), &paint, img_tf, None);
+}
+
+/// Draw a source pixmap into `dst` inside `(0..w, 0..h)` with the given `fit` mode (`contain`, `cover`, `fill`).
+pub fn draw_fitted_pixmap(
+    dst: &mut Pixmap,
+    src: &Pixmap,
+    w: f32,
+    h: f32,
+    fit: &str,
+    transform: Transform,
+    opacity: f32,
+) {
+    draw_fitted_pixmap_ex(
+        dst,
+        src,
+        w,
+        h,
+        fit,
+        false,
+        false,
+        transform,
+        opacity,
+        BlendMode::SourceOver,
+    );
 }
 
 /// Helper to build a tiled pattern paint (unused in v1, kept private if needed later).

@@ -14,7 +14,9 @@ mod text;
 mod woff;
 
 use crate::color::ColorContext;
-use crate::geometry::{build_shape_path, paint_shape, render_preset_svg, render_svg_paths};
+use crate::geometry::{
+    apply_mask_layer, build_shape_path, paint_shape, paint_shape_masked, render_svg_paths,
+};
 use crate::paint::{
     build_paint, decode_data_uri_pixmap, decode_png_pixmap, draw_fitted_pixmap,
     pixmap_to_straight_rgba, resolve_resource,
@@ -315,8 +317,33 @@ impl OimDocument {
         }
 
         let layer_type = layer.get("type").and_then(Value::as_str).unwrap_or("");
+
+        // Mask layers (`mask: {}` or `mask: { mode: "cutout" }`) paint a window frame or punch a cutout
+        if layer.get("mask").is_some() {
+            apply_mask_layer(
+                pixmap,
+                layer,
+                colors,
+                self.metadata.get("resources"),
+                self.canvas_width as f32,
+                self.canvas_height as f32,
+                w,
+                h,
+                parent_tf,
+                tf,
+                opacity,
+            );
+            return;
+        }
+
         match layer_type {
             "group" => {
+                // OIM 2.0 group children are already in canvas coordinates (do not double-translate by group x,y)
+                let group_tf = if rotation.abs() > f32::EPSILON {
+                    parent_tf.pre_rotate_at(rotation, x + w * 0.5, y + h * 0.5)
+                } else {
+                    parent_tf
+                };
                 if let Some(children) = layer.get("children").and_then(Value::as_array) {
                     for child in children {
                         self.render_layer(
@@ -326,7 +353,7 @@ impl OimDocument {
                             child,
                             lang,
                             colors,
-                            tf,
+                            group_tf,
                             opacity,
                         );
                     }
@@ -359,20 +386,40 @@ impl OimDocument {
                     let resources = self.metadata.get("resources");
                     match geom.get("kind").and_then(Value::as_str) {
                         Some("paths") => {
-                            let fills = layer.get("fills").and_then(Value::as_array).map(Vec::as_slice);
-                            render_svg_paths(pixmap, geom, fills, colors, w, h, tf, opacity);
+                            let paths = geom.get("paths").and_then(Value::as_array);
+                            let is_single_frame = paths.is_some_and(|ps| {
+                                ps.len() == 1
+                                    && ps[0].get("fill").is_none()
+                                    && ps[0].get("stroke").is_none()
+                            });
+                            if is_single_frame
+                                && layer.get("fills").and_then(Value::as_array).is_some_and(|f| !f.is_empty())
+                            {
+                                paint_shape_masked(
+                                    pixmap, geom, layer, colors, resources, w, h, tf, opacity,
+                                );
+                            } else {
+                                let fills =
+                                    layer.get("fills").and_then(Value::as_array).map(Vec::as_slice);
+                                render_svg_paths(pixmap, geom, fills, colors, w, h, tf, opacity);
+                            }
                         }
                         Some("preset") => {
-                            let name = geom.get("name").and_then(Value::as_str).unwrap_or("rect");
-                            if !render_preset_svg(pixmap, name, layer, colors, w, h, tf, opacity)
-                                && let Some(path) = build_shape_path(geom, layer.get("corners"), w, h)
-                            {
-                                paint_shape(pixmap, &path, layer, colors, resources, w, h, tf, opacity);
+                            if let Some(path) = build_shape_path(geom, layer.get("corners"), w, h) {
+                                paint_shape(
+                                    pixmap, &path, layer, colors, resources, w, h, tf, opacity,
+                                );
+                            } else {
+                                paint_shape_masked(
+                                    pixmap, geom, layer, colors, resources, w, h, tf, opacity,
+                                );
                             }
                         }
                         _ => {
                             if let Some(path) = build_shape_path(geom, layer.get("corners"), w, h) {
-                                paint_shape(pixmap, &path, layer, colors, resources, w, h, tf, opacity);
+                                paint_shape(
+                                    pixmap, &path, layer, colors, resources, w, h, tf, opacity,
+                                );
                             }
                         }
                     }

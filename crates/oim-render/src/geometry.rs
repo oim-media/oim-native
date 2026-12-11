@@ -2,12 +2,15 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::color::{ColorContext, parse_css_color};
-use crate::paint::{build_paint, decode_data_uri_pixmap, draw_fitted_pixmap, resolve_resource};
+use crate::paint::{
+    build_paint, decode_data_uri_pixmap, draw_fitted_pixmap_ex, parse_blend_mode, resolve_resource,
+};
 use serde_json::Value;
 use std::f32::consts::PI;
 use std::fmt::Write as _;
 use tiny_skia::{
-    FillRule, LineCap, LineJoin, Paint, Path, PathBuilder, Pixmap, Stroke, StrokeDash, Transform,
+    BlendMode, FillRule, LineCap, LineJoin, Mask, Paint, Path, PathBuilder, Pixmap, PixmapPaint,
+    Rect, Stroke, StrokeDash, Transform,
 };
 
 /// Build a `tiny_skia::Path` for non-SVG geometric shapes (`rect`, `ellipse`, `line`, `polygon`, `star`, `preset`).
@@ -67,75 +70,6 @@ pub fn preset_svg_path(name: &str) -> Option<(&'static str, bool)> {
         "arch" => Some(("M 5,95 L 5,50 C 5,25.15 25.15,5 50,5 C 74.85,5 95,25.15 95,50 L 95,95 Z", true)),
         _ => None,
     }
-}
-
-/// Render a curved canonical `preset` shape via `resvg` with exact 0..100 coordinates.
-#[allow(clippy::too_many_arguments)]
-pub fn render_preset_svg(
-    pixmap: &mut Pixmap,
-    name: &str,
-    layer: &Value,
-    colors: &ColorContext,
-    w: f32,
-    h: f32,
-    transform: Transform,
-    layer_opacity: f32,
-) -> bool {
-    let Some((d, fillable)) = preset_svg_path(name) else {
-        return false;
-    };
-    let fill_str = if fillable {
-        layer
-            .get("fills")
-            .and_then(Value::as_array)
-            .and_then(|fs| fs.first())
-            .and_then(|f| f.get("value"))
-            .and_then(|v| colors.resolve_str(v))
-            .unwrap_or("none")
-    } else {
-        "none"
-    };
-    let stroke_val = layer
-        .get("strokes")
-        .and_then(Value::as_array)
-        .and_then(|ss| ss.first());
-    let stroke_str = stroke_val
-        .and_then(|s| s.get("paint"))
-        .and_then(|p| p.get("value"))
-        .and_then(|v| colors.resolve_str(v));
-    let stroke_w = stroke_val
-        .and_then(|s| s.get("width"))
-        .and_then(Value::as_f64)
-        .unwrap_or(0.0);
-
-    let mut svg = String::with_capacity(512);
-    let _ = write!(
-        svg,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 100 100" preserveAspectRatio="none" opacity="{layer_opacity}"><path d="{d}" fill="{}""#,
-        escape_attr(fill_str)
-    );
-    if let Some(sc) = stroke_str
-        && stroke_w > 0.0
-    {
-        let _ = write!(svg, r#" stroke="{}" stroke-width="{stroke_w}""#, escape_attr(sc));
-    }
-    svg.push_str("/></svg>");
-
-    let opt = resvg::usvg::Options::default();
-    if let Ok(tree) = resvg::usvg::Tree::from_str(&svg, &opt) {
-        let scale = (transform.sx.hypot(transform.ky)).max(0.01);
-        let pw = (w * scale).ceil().max(1.0) as u32;
-        let ph = (h * scale).ceil().max(1.0) as u32;
-        if let Some(mut local) = Pixmap::new(pw, ph) {
-            let mut pmut = local.as_mut();
-            resvg::render(&tree, Transform::from_scale(scale, scale), &mut pmut);
-            let inv = 1.0 / scale;
-            let tf = transform.pre_scale(inv, inv);
-            let paint = tiny_skia::PixmapPaint::default();
-            pixmap.draw_pixmap(0, 0, local.as_ref(), &paint, tf, None);
-        }
-    }
-    true
 }
 
 /// Canonical polygon presets in `0 0 100 100` from `@oim-media/core/src/geoShapes.ts`.
@@ -289,6 +223,301 @@ pub fn render_svg_paths(
     }
 }
 
+/// Render any shape geometry (`rect`, `ellipse`, `polygon`, `star`, `preset`, or single-path `paths`)
+/// into a canvas-sized alpha `Mask` (white inside the figure, transparent outside).
+pub fn build_geometry_mask(
+    geom: &Value,
+    corners: Option<&Value>,
+    w: f32,
+    h: f32,
+    canvas_w: u32,
+    canvas_h: u32,
+    transform: Transform,
+) -> Option<Mask> {
+    if let Some(path) = build_shape_path(geom, corners, w, h) {
+        let mut mask = Mask::new(canvas_w, canvas_h)?;
+        mask.fill_path(&path, FillRule::Winding, true, transform);
+        return Some(mask);
+    }
+
+    // Curved preset (`cloud`, `arch`, `heart`, etc.) or single-path SVG silhouette (`marco-svg`)
+    let svg_doc = match geom.get("kind").and_then(Value::as_str) {
+        Some("preset") => {
+            let name = geom.get("name").and_then(Value::as_str)?;
+            let (d, _) = preset_svg_path(name)?;
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 100 100" preserveAspectRatio="none"><path d="{d}" fill="#ffffff"/></svg>"##
+            )
+        }
+        Some("paths") => {
+            let paths = geom.get("paths").and_then(Value::as_array)?;
+            let first = paths.first()?;
+            let d = first.get("d").and_then(Value::as_str)?;
+            let vb = geom
+                .get("viewBox")
+                .and_then(Value::as_array)
+                .and_then(|arr| {
+                    if arr.len() == 4 {
+                        Some([
+                            arr[0].as_f64()? as f32,
+                            arr[1].as_f64()? as f32,
+                            arr[2].as_f64()? as f32,
+                            arr[3].as_f64()? as f32,
+                        ])
+                    } else {
+                        None
+                    }
+                })
+                .unwrap_or([0.0, 0.0, w.max(1.0), h.max(1.0)]);
+            format!(
+                r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="{} {} {} {}" preserveAspectRatio="none"><path d="{}" fill="#ffffff"/></svg>"##,
+                vb[0],
+                vb[1],
+                vb[2],
+                vb[3],
+                escape_attr(d)
+            )
+        }
+        _ => return None,
+    };
+
+    let opt = resvg::usvg::Options::default();
+    let tree = resvg::usvg::Tree::from_str(&svg_doc, &opt).ok()?;
+    let mut tmp = Pixmap::new(canvas_w, canvas_h)?;
+    let mut pmut = tmp.as_mut();
+    resvg::render(&tree, transform, &mut pmut);
+    Some(Mask::from_pixmap(tmp.as_ref(), tiny_skia::MaskType::Alpha))
+}
+
+/// Paint any shape layer (including curved presets & single-path frames with image/gradient/color fills).
+#[allow(clippy::too_many_arguments)]
+pub fn paint_shape_masked(
+    pixmap: &mut Pixmap,
+    geom: &Value,
+    layer: &Value,
+    colors: &ColorContext,
+    resources: Option<&Value>,
+    w: f32,
+    h: f32,
+    transform: Transform,
+    layer_opacity: f32,
+) {
+    let blend = parse_blend_mode(layer.get("blend").and_then(Value::as_str));
+    let Some(mask) = build_geometry_mask(
+        geom,
+        layer.get("corners"),
+        w,
+        h,
+        pixmap.width(),
+        pixmap.height(),
+        transform,
+    ) else {
+        return;
+    };
+
+    if let Some(fills) = layer.get("fills").and_then(Value::as_array)
+        && let Some(mut tmp) = Pixmap::new(pixmap.width(), pixmap.height())
+        && let Some(rect) = Rect::from_xywh(0.0, 0.0, w, h)
+    {
+        let rect_path = PathBuilder::from_rect(rect);
+        for raw_fill in fills.iter().rev() {
+            let fill = resolve_resource(raw_fill, resources);
+            if fill.get("kind").and_then(Value::as_str) == Some("image") {
+                if let Some(uri) = fill.get("src").and_then(Value::as_str)
+                    && uri.starts_with("data:image/")
+                    && let Some(pm) = decode_data_uri_pixmap(uri)
+                {
+                    let fit = fill.get("fit").and_then(Value::as_str).unwrap_or("cover");
+                    let flip_x = fill.get("flipX").and_then(Value::as_bool).unwrap_or(false);
+                    let flip_y = fill.get("flipY").and_then(Value::as_bool).unwrap_or(false);
+                    let op = fill.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                    draw_fitted_pixmap_ex(
+                        &mut tmp,
+                        &pm,
+                        w,
+                        h,
+                        fit,
+                        flip_x,
+                        flip_y,
+                        transform,
+                        op * layer_opacity,
+                        BlendMode::SourceOver,
+                    );
+                }
+            } else if let Some(paint) = build_paint(fill, colors, w, h, layer_opacity) {
+                tmp.fill_path(&rect_path, &paint, FillRule::Winding, transform, None);
+            }
+        }
+        let pp = PixmapPaint {
+            blend_mode: blend,
+            ..PixmapPaint::default()
+        };
+        pixmap.draw_pixmap(0, 0, tmp.as_ref(), &pp, Transform::identity(), Some(&mask));
+    }
+
+    // Strokes on curved presets via SVG
+    if geom.get("kind").and_then(Value::as_str) == Some("preset")
+        && let Some(name) = geom.get("name").and_then(Value::as_str)
+        && preset_svg_path(name).is_some()
+        && layer.get("strokes").and_then(Value::as_array).is_some_and(|s| !s.is_empty())
+    {
+        render_preset_stroke_svg(pixmap, name, layer, colors, w, h, transform, layer_opacity);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_preset_stroke_svg(
+    pixmap: &mut Pixmap,
+    name: &str,
+    layer: &Value,
+    colors: &ColorContext,
+    w: f32,
+    h: f32,
+    transform: Transform,
+    layer_opacity: f32,
+) {
+    let Some((d, _)) = preset_svg_path(name) else {
+        return;
+    };
+    let Some(strokes) = layer.get("strokes").and_then(Value::as_array) else {
+        return;
+    };
+    for st in strokes {
+        let Some(sc) = st
+            .get("paint")
+            .and_then(|p| p.get("value"))
+            .and_then(|v| colors.resolve_str(v))
+        else {
+            continue;
+        };
+        let sw = st.get("width").and_then(Value::as_f64).unwrap_or(0.0);
+        if sw <= 0.0 {
+            continue;
+        }
+        let svg = format!(
+            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="0 0 100 100" preserveAspectRatio="none" opacity="{layer_opacity}"><path d="{d}" fill="none" stroke="{}" stroke-width="{sw}" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg>"#,
+            escape_attr(sc)
+        );
+        let opt = resvg::usvg::Options::default();
+        if let Ok(tree) = resvg::usvg::Tree::from_str(&svg, &opt) {
+            let mut pmut = pixmap.as_mut();
+            resvg::render(&tree, transform, &mut pmut);
+        }
+    }
+}
+
+/// Apply an OIM 2.0 `mask` layer (`mode: "window"` default, or `mode: "cutout"`).
+#[allow(clippy::too_many_arguments)]
+pub fn apply_mask_layer(
+    pixmap: &mut Pixmap,
+    layer: &Value,
+    colors: &ColorContext,
+    resources: Option<&Value>,
+    canvas_w: f32,
+    canvas_h: f32,
+    w: f32,
+    h: f32,
+    root_tf: Transform,
+    layer_tf: Transform,
+    layer_opacity: f32,
+) {
+    let Some(geom) = layer.get("geometry") else {
+        return;
+    };
+    let mode = layer
+        .get("mask")
+        .and_then(|m| m.get("mode"))
+        .and_then(Value::as_str)
+        .unwrap_or("window");
+
+    let Some(mut hole_mask) = build_geometry_mask(
+        geom,
+        layer.get("corners"),
+        w,
+        h,
+        pixmap.width(),
+        pixmap.height(),
+        layer_tf,
+    ) else {
+        return;
+    };
+
+    if mode == "cutout" {
+        // Cutout: keep pixels outside the mask's box and inside its figure; clear inside box & outside figure.
+        let Some(box_rect) = Rect::from_xywh(0.0, 0.0, w, h) else {
+            return;
+        };
+        let box_path = PathBuilder::from_rect(box_rect);
+        let Some(mut box_mask) = Mask::new(pixmap.width(), pixmap.height()) else {
+            return;
+        };
+        box_mask.fill_path(&box_path, FillRule::Winding, true, layer_tf);
+
+        // Effective keep alpha = (not in box) OR (in figure)
+        let box_data = box_mask.data();
+        let fig_data = hole_mask.data();
+        let dst = pixmap.data_mut();
+        for ((&b, &f), px) in box_data
+            .iter()
+            .zip(fig_data.iter())
+            .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+        {
+            if b == 0 {
+                continue;
+            }
+            let keep = ((255u16 - b as u16) + ((b as u16 * f as u16 + 127) / 255)).min(255);
+            if keep < 255 {
+                px[0] = ((px[0] as u16 * keep + 127) / 255) as u8;
+                px[1] = ((px[1] as u16 * keep + 127) / 255) as u8;
+                px[2] = ((px[2] as u16 * keep + 127) / 255) as u8;
+                px[3] = ((px[3] as u16 * keep + 127) / 255) as u8;
+            }
+        }
+        return;
+    }
+
+    // Window mode: paint layer.fills over the full canvas, cutting out `hole_mask`, then draw strokes on outline.
+    hole_mask.invert();
+    if let Some(fills) = layer.get("fills").and_then(Value::as_array)
+        && let Some(canvas_rect) = Rect::from_xywh(0.0, 0.0, canvas_w, canvas_h)
+    {
+        let canvas_path = PathBuilder::from_rect(canvas_rect);
+        for raw_fill in fills.iter().rev() {
+            let fill = resolve_resource(raw_fill, resources);
+            if let Some(paint) = build_paint(fill, colors, canvas_w, canvas_h, layer_opacity) {
+                pixmap.fill_path(&canvas_path, &paint, FillRule::Winding, root_tf, Some(&hole_mask));
+            }
+        }
+    }
+
+    // Draw stroke around the window outline (unclipped)
+    if let Some(path) = build_shape_path(geom, layer.get("corners"), w, h) {
+        if let Some(strokes) = layer.get("strokes").and_then(Value::as_array) {
+            for st in strokes {
+                let width = st.get("width").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                if width <= 0.0 {
+                    continue;
+                }
+                if let Some(paint_val) = st.get("paint")
+                    && let Some(paint) = build_paint(paint_val, colors, w, h, layer_opacity)
+                {
+                    let stroke = Stroke {
+                        width,
+                        line_cap: LineCap::Round,
+                        line_join: LineJoin::Round,
+                        ..Stroke::default()
+                    };
+                    pixmap.stroke_path(&path, &paint, &stroke, layer_tf, None);
+                }
+            }
+        }
+    } else if geom.get("kind").and_then(Value::as_str) == Some("preset")
+        && let Some(name) = geom.get("name").and_then(Value::as_str)
+    {
+        render_preset_stroke_svg(pixmap, name, layer, colors, w, h, layer_tf, layer_opacity);
+    }
+}
+
 /// Paint fills, simple drop shadows, and strokes for a geometric `Path`.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_shape(
@@ -302,6 +531,7 @@ pub fn paint_shape(
     transform: Transform,
     layer_opacity: f32,
 ) {
+    let blend = parse_blend_mode(layer.get("blend").and_then(Value::as_str));
     // Simple offset drop shadow (non-blurred approximation in v1; clean & fast)
     if let Some(effects) = layer.get("effects").and_then(Value::as_array) {
         for fx in effects {
@@ -338,6 +568,8 @@ pub fn paint_shape(
                     && let Some(pm) = decode_data_uri_pixmap(uri)
                 {
                     let fit = fill.get("fit").and_then(Value::as_str).unwrap_or("cover");
+                    let flip_x = fill.get("flipX").and_then(Value::as_bool).unwrap_or(false);
+                    let flip_y = fill.get("flipY").and_then(Value::as_bool).unwrap_or(false);
                     let op = fill.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
                     let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height());
                     if let Some(m) = mask.as_mut() {
@@ -345,18 +577,34 @@ pub fn paint_shape(
                     }
                     // Draw clipped image via temporary pixmap when mask is active
                     if let Some(mut tmp) = Pixmap::new(pixmap.width(), pixmap.height()) {
-                        draw_fitted_pixmap(&mut tmp, &pm, w, h, fit, transform, op * layer_opacity);
+                        draw_fitted_pixmap_ex(
+                            &mut tmp,
+                            &pm,
+                            w,
+                            h,
+                            fit,
+                            flip_x,
+                            flip_y,
+                            transform,
+                            op * layer_opacity,
+                            BlendMode::SourceOver,
+                        );
+                        let pp = PixmapPaint {
+                            blend_mode: blend,
+                            ..PixmapPaint::default()
+                        };
                         pixmap.draw_pixmap(
                             0,
                             0,
                             tmp.as_ref(),
-                            &tiny_skia::PixmapPaint::default(),
+                            &pp,
                             Transform::identity(),
                             mask.as_ref(),
                         );
                     }
                 }
-            } else if let Some(paint) = build_paint(fill, colors, w, h, layer_opacity) {
+            } else if let Some(mut paint) = build_paint(fill, colors, w, h, layer_opacity) {
+                paint.blend_mode = blend;
                 pixmap.fill_path(path, &paint, FillRule::Winding, transform, None);
             }
         }
