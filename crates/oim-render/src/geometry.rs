@@ -2,7 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::color::{ColorContext, parse_css_color};
-use crate::paint::build_paint;
+use crate::paint::{build_paint, decode_data_uri_pixmap, draw_fitted_pixmap, resolve_resource};
 use serde_json::Value;
 use std::f32::consts::PI;
 use std::fmt::Write as _;
@@ -296,6 +296,7 @@ pub fn paint_shape(
     path: &Path,
     layer: &Value,
     colors: &ColorContext,
+    resources: Option<&Value>,
     w: f32,
     h: f32,
     transform: Transform,
@@ -327,10 +328,35 @@ pub fn paint_shape(
         }
     }
 
-    // Fills
+    // Fills (CSS stack order: last fill at bottom, fills[0] on top)
     if let Some(fills) = layer.get("fills").and_then(Value::as_array) {
-        for fill in fills {
-            if let Some(paint) = build_paint(fill, colors, w, h, layer_opacity) {
+        for raw_fill in fills.iter().rev() {
+            let fill = resolve_resource(raw_fill, resources);
+            if fill.get("kind").and_then(Value::as_str) == Some("image") {
+                if let Some(uri) = fill.get("src").and_then(Value::as_str)
+                    && uri.starts_with("data:image/")
+                    && let Some(pm) = decode_data_uri_pixmap(uri)
+                {
+                    let fit = fill.get("fit").and_then(Value::as_str).unwrap_or("cover");
+                    let op = fill.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                    let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height());
+                    if let Some(m) = mask.as_mut() {
+                        m.fill_path(path, FillRule::Winding, true, transform);
+                    }
+                    // Draw clipped image via temporary pixmap when mask is active
+                    if let Some(mut tmp) = Pixmap::new(pixmap.width(), pixmap.height()) {
+                        draw_fitted_pixmap(&mut tmp, &pm, w, h, fit, transform, op * layer_opacity);
+                        pixmap.draw_pixmap(
+                            0,
+                            0,
+                            tmp.as_ref(),
+                            &tiny_skia::PixmapPaint::default(),
+                            Transform::identity(),
+                            mask.as_ref(),
+                        );
+                    }
+                }
+            } else if let Some(paint) = build_paint(fill, colors, w, h, layer_opacity) {
                 pixmap.fill_path(path, &paint, FillRule::Winding, transform, None);
             }
         }

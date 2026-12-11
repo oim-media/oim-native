@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::color::ColorContext;
+use crate::paint::build_paint;
 use crate::woff::decode_font_to_sfnt;
 use base64::Engine as _;
 use cosmic_text::{
@@ -9,7 +10,7 @@ use cosmic_text::{
     SwashCache, Weight, Wrap,
 };
 use serde_json::Value;
-use tiny_skia::{Color, Pixmap, PixmapPaint, Transform};
+use tiny_skia::{Color, FillRule, PathBuilder, Pixmap, PixmapPaint, Rect, Transform};
 
 /// Build a `FontSystem` populated with all embedded fonts from the OIM document (WOFF/TTF/OTF)
 /// plus system fonts as fallback.
@@ -119,11 +120,14 @@ pub fn render_text_layer(
             .max(1.0)
     };
 
-    // Resolve text fill color
-    let fill_color = layer
+    // Resolve text fill (color OR gradient)
+    let first_fill = layer
         .get("fills")
         .and_then(Value::as_array)
-        .and_then(|arr| arr.first())
+        .and_then(|arr| arr.first());
+    let gradient_fill = first_fill.filter(|f| f.get("kind").and_then(Value::as_str) == Some("gradient"));
+
+    let fill_color = first_fill
         .and_then(|f| {
             if f.get("kind").and_then(Value::as_str) == Some("color") {
                 let op = f.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
@@ -133,7 +137,7 @@ pub fn render_text_layer(
             }
         })
         .unwrap_or_else(|| {
-            let mut c = Color::BLACK;
+            let mut c = Color::WHITE;
             c.set_alpha(layer_opacity.clamp(0.0, 1.0));
             c
         });
@@ -204,6 +208,33 @@ pub fn render_text_layer(
             }
         }
     });
+
+    // If text uses a gradient fill, apply gradient clipped by the rendered glyph alpha mask
+    if let Some(gfill) = gradient_fill
+        && let Some(paint) = build_paint(gfill, colors, render_w as f32, render_h as f32, layer_opacity)
+        && let Some(mut grad_pm) = Pixmap::new(render_w, render_h)
+        && let Some(rect) = Rect::from_xywh(0.0, 0.0, render_w as f32, render_h as f32)
+    {
+        let path = PathBuilder::from_rect(rect);
+        grad_pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
+        let gdata = grad_pm.data();
+        let ldata = local.data_mut();
+        for (gp, lp) in gdata
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .zip(ldata.as_chunks_mut::<4>().0.iter_mut())
+        {
+            let a = lp[3] as u16;
+            if a == 0 {
+                continue;
+            }
+            lp[0] = ((gp[0] as u16 * a + 127) / 255) as u8;
+            lp[1] = ((gp[1] as u16 * a + 127) / 255) as u8;
+            lp[2] = ((gp[2] as u16 * a + 127) / 255) as u8;
+            lp[3] = ((gp[3] as u16 * a + 127) / 255) as u8;
+        }
+    }
 
     // Undo the `scale` baked into `local` when applying `transform`
     let inv_scale = 1.0 / scale;

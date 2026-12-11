@@ -17,7 +17,7 @@ use crate::color::ColorContext;
 use crate::geometry::{build_shape_path, paint_shape, render_preset_svg, render_svg_paths};
 use crate::paint::{
     build_paint, decode_data_uri_pixmap, decode_png_pixmap, draw_fitted_pixmap,
-    pixmap_to_straight_rgba,
+    pixmap_to_straight_rgba, resolve_resource,
 };
 use crate::text::{build_font_system, render_text_layer};
 use cosmic_text::SwashCache;
@@ -190,7 +190,10 @@ impl OimDocument {
 
         let has_base = has_base_layer(layers);
 
-        // Paint canvas background fills unless an `oim:base` layer carries the baked canvas.
+        let resources = self.metadata.get("resources");
+
+        // Paint canvas background fills (CSS stack order: last fill at bottom, fills[0] on top)
+        // unless an `oim:base` layer carries the baked canvas.
         if !has_base
             && let Some(canvas) = self.metadata.get("canvas")
             && let Some(fills) = canvas.get("fills").and_then(Value::as_array)
@@ -202,14 +205,25 @@ impl OimDocument {
             )
         {
             let path = PathBuilder::from_rect(rect);
-            for fill in fills {
-                if let Some(paint) = build_paint(
-                    fill,
-                    &colors,
-                    self.canvas_width as f32,
-                    self.canvas_height as f32,
-                    1.0,
-                ) {
+            let cw = self.canvas_width as f32;
+            let ch = self.canvas_height as f32;
+            for raw_fill in fills.iter().rev() {
+                let fill = resolve_resource(raw_fill, resources);
+                if fill.get("kind").and_then(Value::as_str) == Some("image") {
+                    if let Some(uri) = fill.get("src").and_then(Value::as_str) {
+                        let fit = fill.get("fit").and_then(Value::as_str).unwrap_or("cover");
+                        let op = fill.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                        if uri == "oim:base" {
+                            if let Some(base) = self.base_pixmap.as_ref() {
+                                draw_fitted_pixmap(&mut pixmap, base, cw, ch, fit, root_tf, op);
+                            }
+                        } else if uri.starts_with("data:image/")
+                            && let Some(pm) = decode_data_uri_pixmap(uri)
+                        {
+                            draw_fitted_pixmap(&mut pixmap, &pm, cw, ch, fit, root_tf, op);
+                        }
+                    }
+                } else if let Some(paint) = build_paint(fill, &colors, cw, ch, 1.0) {
                     pixmap.fill_path(&path, &paint, FillRule::Winding, root_tf, None);
                 }
             }
@@ -320,7 +334,13 @@ impl OimDocument {
             }
             "image" => {
                 if let Some(img) = layer.get("image") {
-                    let src_str = resolve_image_src(img.get("src"), lang);
+                    let resources = self.metadata.get("resources");
+                    let src_val = img.get("src").map(|v| resolve_resource(v, resources));
+                    let src_str = src_val.and_then(|v| {
+                        v.get("src")
+                            .and_then(Value::as_str)
+                            .or_else(|| resolve_image_src(Some(v), lang))
+                    });
                     let fit = img.get("fit").and_then(Value::as_str).unwrap_or("cover");
                     if src_str == Some("oim:base") {
                         if let Some(base) = self.base_pixmap.as_ref() {
@@ -336,6 +356,7 @@ impl OimDocument {
             }
             "shape" => {
                 if let Some(geom) = layer.get("geometry") {
+                    let resources = self.metadata.get("resources");
                     match geom.get("kind").and_then(Value::as_str) {
                         Some("paths") => {
                             let fills = layer.get("fills").and_then(Value::as_array).map(Vec::as_slice);
@@ -346,12 +367,12 @@ impl OimDocument {
                             if !render_preset_svg(pixmap, name, layer, colors, w, h, tf, opacity)
                                 && let Some(path) = build_shape_path(geom, layer.get("corners"), w, h)
                             {
-                                paint_shape(pixmap, &path, layer, colors, w, h, tf, opacity);
+                                paint_shape(pixmap, &path, layer, colors, resources, w, h, tf, opacity);
                             }
                         }
                         _ => {
                             if let Some(path) = build_shape_path(geom, layer.get("corners"), w, h) {
-                                paint_shape(pixmap, &path, layer, colors, w, h, tf, opacity);
+                                paint_shape(pixmap, &path, layer, colors, resources, w, h, tf, opacity);
                             }
                         }
                     }

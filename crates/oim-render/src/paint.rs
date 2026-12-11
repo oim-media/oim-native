@@ -103,13 +103,50 @@ pub fn pixmap_to_straight_rgba(pixmap: &Pixmap) -> Vec<u8> {
     out
 }
 
-/// Decode a `data:image/png;base64,...` URI into a `Pixmap`.
+/// Decode any `data:image/*;base64,...` URI (PNG, JPEG, WebP) into a premultiplied `Pixmap`.
 pub fn decode_data_uri_pixmap(uri: &str) -> Option<Pixmap> {
     let (_, b64) = uri.split_once(";base64,")?;
     let bytes = base64::engine::general_purpose::STANDARD
         .decode(b64.trim())
         .ok()?;
-    decode_png_pixmap(&bytes)
+    decode_any_image_pixmap(&bytes)
+}
+
+/// Decode PNG, JPEG, or WebP bytes into a premultiplied `tiny_skia::Pixmap`.
+pub fn decode_any_image_pixmap(bytes: &[u8]) -> Option<Pixmap> {
+    if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
+        return decode_png_pixmap(bytes);
+    }
+    let dyn_img = image::load_from_memory(bytes).ok()?;
+    let rgba = dyn_img.to_rgba8();
+    let (w, h) = rgba.dimensions();
+    let mut pixmap = Pixmap::new(w, h)?;
+    let src = rgba.as_raw();
+    let dst = pixmap.data_mut();
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let a = s[3] as u16;
+        d[0] = ((s[0] as u16 * a + 127) / 255) as u8;
+        d[1] = ((s[1] as u16 * a + 127) / 255) as u8;
+        d[2] = ((s[2] as u16 * a + 127) / 255) as u8;
+        d[3] = s[3];
+    }
+    Some(pixmap)
+}
+
+/// Resolve `{ "ref": "res_..." }` against `document.resources`.
+pub fn resolve_resource<'a>(val: &'a Value, resources: Option<&'a Value>) -> &'a Value {
+    if let Some(ref_id) = val.get("ref").and_then(Value::as_str)
+        && let Some(res_map) = resources.and_then(Value::as_object)
+        && let Some(target) = res_map.get(ref_id)
+    {
+        return target;
+    }
+    val
 }
 
 /// Build a `tiny_skia::Paint` from an OIM 2.0 paint object (`color` or `gradient`).
