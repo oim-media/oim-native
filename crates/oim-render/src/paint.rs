@@ -1,0 +1,264 @@
+// Copyright (c) 2026 Xue Studios LLC
+// SPDX-License-Identifier: Apache-2.0
+
+use crate::color::ColorContext;
+use base64::Engine as _;
+use serde_json::Value;
+use std::io::Cursor;
+use tiny_skia::{
+    Color, FilterQuality, GradientStop, LinearGradient, Paint, Pattern, Pixmap, PixmapPaint, Point,
+    RadialGradient, SpreadMode, Transform,
+};
+
+/// Decode raw PNG bytes into a premultiplied `tiny_skia::Pixmap`.
+pub fn decode_png_pixmap(bytes: &[u8]) -> Option<Pixmap> {
+    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
+    let mut reader = decoder.read_info().ok()?;
+    let mut buf = vec![0u8; reader.output_buffer_size()];
+    let info = reader.next_frame(&mut buf).ok()?;
+    let raw = &buf[..info.buffer_size()];
+    let mut pixmap = Pixmap::new(info.width, info.height)?;
+    let dst = pixmap.data_mut();
+
+    match info.color_type {
+        png::ColorType::Rgba => {
+            for (src_px, dst_px) in raw
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let a = src_px[3] as u16;
+                dst_px[0] = ((src_px[0] as u16 * a + 127) / 255) as u8;
+                dst_px[1] = ((src_px[1] as u16 * a + 127) / 255) as u8;
+                dst_px[2] = ((src_px[2] as u16 * a + 127) / 255) as u8;
+                dst_px[3] = src_px[3];
+            }
+        }
+        png::ColorType::Rgb => {
+            for (src_px, dst_px) in raw
+                .as_chunks::<3>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+            {
+                dst_px[0] = src_px[0];
+                dst_px[1] = src_px[1];
+                dst_px[2] = src_px[2];
+                dst_px[3] = 255;
+            }
+        }
+        png::ColorType::GrayscaleAlpha => {
+            for (src_px, dst_px) in raw
+                .as_chunks::<2>()
+                .0
+                .iter()
+                .zip(dst.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let a = src_px[1] as u16;
+                let g = ((src_px[0] as u16 * a + 127) / 255) as u8;
+                dst_px[0] = g;
+                dst_px[1] = g;
+                dst_px[2] = g;
+                dst_px[3] = src_px[1];
+            }
+        }
+        png::ColorType::Grayscale => {
+            for (&g, dst_px) in raw.iter().zip(dst.as_chunks_mut::<4>().0.iter_mut()) {
+                dst_px[0] = g;
+                dst_px[1] = g;
+                dst_px[2] = g;
+                dst_px[3] = 255;
+            }
+        }
+        png::ColorType::Indexed => return None,
+    }
+    Some(pixmap)
+}
+
+/// Convert premultiplied `Pixmap` bytes back to straight RGBA8 (standard for GPU textures & PNG).
+pub fn pixmap_to_straight_rgba(pixmap: &Pixmap) -> Vec<u8> {
+    let src = pixmap.data();
+    let mut out = vec![0u8; src.len()];
+    for (s, d) in src
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(out.as_chunks_mut::<4>().0.iter_mut())
+    {
+        let a = s[3];
+        if a == 0 {
+            d.copy_from_slice(&[0, 0, 0, 0]);
+        } else if a == 255 {
+            d.copy_from_slice(s);
+        } else {
+            let af = a as f32 / 255.0;
+            d[0] = ((s[0] as f32 / af).round().clamp(0.0, 255.0)) as u8;
+            d[1] = ((s[1] as f32 / af).round().clamp(0.0, 255.0)) as u8;
+            d[2] = ((s[2] as f32 / af).round().clamp(0.0, 255.0)) as u8;
+            d[3] = a;
+        }
+    }
+    out
+}
+
+/// Decode a `data:image/png;base64,...` URI into a `Pixmap`.
+pub fn decode_data_uri_pixmap(uri: &str) -> Option<Pixmap> {
+    let (_, b64) = uri.split_once(";base64,")?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(b64.trim())
+        .ok()?;
+    decode_png_pixmap(&bytes)
+}
+
+/// Build a `tiny_skia::Paint` from an OIM 2.0 paint object (`color` or `gradient`).
+pub fn build_paint<'a>(
+    fill: &Value,
+    colors: &ColorContext,
+    w: f32,
+    h: f32,
+    layer_opacity: f32,
+) -> Option<Paint<'a>> {
+    let kind = fill.get("kind").and_then(Value::as_str)?;
+    let fill_opacity = fill
+        .get("opacity")
+        .and_then(Value::as_f64)
+        .map(|v| v as f32)
+        .unwrap_or(1.0);
+    let alpha = (fill_opacity * layer_opacity).clamp(0.0, 1.0);
+
+    match kind {
+        "color" => {
+            let color = colors.resolve_color(fill.get("value")?, alpha)?;
+            let mut paint = Paint::default();
+            paint.set_color(color);
+            paint.anti_alias = true;
+            Some(paint)
+        }
+        "gradient" => {
+            let grad = fill.get("gradient")?;
+            let gtype = grad
+                .get("type")
+                .and_then(Value::as_str)
+                .unwrap_or("linear");
+            let stops_val = grad.get("stops").and_then(Value::as_array)?;
+            if stops_val.len() < 2 {
+                return None;
+            }
+            let last_idx = (stops_val.len() - 1) as f32;
+            let mut stops = Vec::with_capacity(stops_val.len());
+            for (i, st) in stops_val.iter().enumerate() {
+                let c = colors.resolve_color(st.get("color")?, alpha)?;
+                let pos = st
+                    .get("at")
+                    .and_then(Value::as_f64)
+                    .map(|v| v as f32)
+                    .unwrap_or(i as f32 / last_idx)
+                    .clamp(0.0, 1.0);
+                stops.push(GradientStop::new(pos, c));
+            }
+            let shader = match gtype {
+                "radial" => {
+                    let cx = w * 0.5;
+                    let cy = h * 0.5;
+                    let radius = (cx * cx + cy * cy).sqrt().max(1.0);
+                    RadialGradient::new(
+                        Point::from_xy(cx, cy),
+                        Point::from_xy(cx, cy),
+                        radius,
+                        stops,
+                        SpreadMode::Pad,
+                        Transform::identity(),
+                    )?
+                }
+                _ => {
+                    // CSS angle: 0deg = bottom->top, 90deg = left->right, 180deg = top->bottom
+                    let deg = grad.get("angle").and_then(Value::as_f64).unwrap_or(180.0) as f32;
+                    let rad = (deg - 90.0).to_radians();
+                    let dx = rad.cos();
+                    let dy = rad.sin();
+                    let cx = w * 0.5;
+                    let cy = h * 0.5;
+                    let half = (w * dx.abs() + h * dy.abs()) * 0.5;
+                    let start = Point::from_xy(cx - dx * half, cy - dy * half);
+                    let end = Point::from_xy(cx + dx * half, cy + dy * half);
+                    LinearGradient::new(start, end, stops, SpreadMode::Pad, Transform::identity())?
+                }
+            };
+            Some(Paint {
+                shader,
+                anti_alias: true,
+                ..Paint::default()
+            })
+        }
+        _ => None,
+    }
+}
+
+/// Draw a source pixmap into `dst` inside `(0..w, 0..h)` with the given `fit` mode (`contain`, `cover`, `fill`).
+pub fn draw_fitted_pixmap(
+    dst: &mut Pixmap,
+    src: &Pixmap,
+    w: f32,
+    h: f32,
+    fit: &str,
+    transform: Transform,
+    opacity: f32,
+) {
+    let sw = src.width() as f32;
+    let sh = src.height() as f32;
+    if sw <= 0.0 || sh <= 0.0 || w <= 0.0 || h <= 0.0 {
+        return;
+    }
+
+    let (sx, sy) = match fit {
+        "fill" => (w / sw, h / sh),
+        "contain" | "scale-down" => {
+            let s = (w / sw).min(h / sh);
+            (s, s)
+        }
+        _ => {
+            // "cover" default
+            let s = (w / sw).max(h / sh);
+            (s, s)
+        }
+    };
+    let dx = (w - sw * sx) * 0.5;
+    let dy = (h - sh * sy) * 0.5;
+
+    let img_tf = transform
+        .pre_translate(dx, dy)
+        .pre_scale(sx, sy);
+
+    let paint = PixmapPaint {
+        opacity: opacity.clamp(0.0, 1.0),
+        quality: FilterQuality::Bicubic,
+        ..PixmapPaint::default()
+    };
+    dst.draw_pixmap(0, 0, src.as_ref(), &paint, img_tf, None);
+}
+
+/// Helper to build a tiled pattern paint (unused in v1, kept private if needed later).
+#[allow(dead_code)]
+pub fn solid_color_paint(color: Color) -> Paint<'static> {
+    let mut p = Paint::default();
+    p.set_color(color);
+    p.anti_alias = true;
+    p
+}
+
+#[allow(dead_code)]
+pub fn pixmap_pattern<'a>(pm: &'a Pixmap, opacity: f32) -> Paint<'a> {
+    Paint {
+        shader: Pattern::new(
+            pm.as_ref(),
+            SpreadMode::Pad,
+            FilterQuality::Bicubic,
+            opacity,
+            Transform::identity(),
+        ),
+        anti_alias: true,
+        ..Paint::default()
+    }
+}

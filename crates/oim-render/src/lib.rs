@@ -1,0 +1,445 @@
+// Copyright (c) 2026 Xue Studios LLC
+// SPDX-License-Identifier: Apache-2.0
+
+//! Pure-Rust CPU renderer for signed `.oim.png` interactive images.
+//!
+//! Renders multilingual text (with embedded WOFF/TTF fonts), shapes, gradients,
+//! SVG paths, embedded/base images, and light/dark palettes directly into a straight
+//! `RGBA8` pixel buffer — with zero browser or WebView dependency.
+
+mod color;
+mod geometry;
+mod paint;
+mod text;
+mod woff;
+
+use crate::color::ColorContext;
+use crate::geometry::{build_shape_path, paint_shape, render_svg_paths};
+use crate::paint::{
+    build_paint, decode_data_uri_pixmap, decode_png_pixmap, draw_fitted_pixmap,
+    pixmap_to_straight_rgba,
+};
+use crate::text::{build_font_system, render_text_layer};
+use cosmic_text::SwashCache;
+use serde_json::Value;
+use std::fmt;
+use std::time::SystemTime;
+use tiny_skia::{FillRule, PathBuilder, Pixmap, Rect, Transform};
+
+pub use oim::{DEFAULT_LANGUAGE, OimError, ReeditPermission, SecurityStatus};
+
+/// Errors produced when opening or rendering an `.oim.png` document.
+#[derive(Debug)]
+pub enum RenderError {
+    /// Failed to extract OIM metadata from the PNG.
+    Extract(OimError),
+    /// Cryptographic signature or image seal check failed (tampered/corrupt file).
+    Refused(SecurityStatus),
+    /// Invalid or zero canvas dimensions.
+    InvalidCanvas,
+    /// Failed to encode rendered image as PNG.
+    PngEncode(String),
+}
+
+impl fmt::Display for RenderError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Extract(e) => write!(f, "failed to extract OIM metadata: {e:?}"),
+            Self::Refused(s) => write!(f, "OIM security verification refused file: {s:?}"),
+            Self::InvalidCanvas => write!(f, "invalid OIM canvas dimensions"),
+            Self::PngEncode(e) => write!(f, "failed to encode PNG: {e}"),
+        }
+    }
+}
+
+impl std::error::Error for RenderError {}
+
+/// Options controlling how an [`OimDocument`] is rendered.
+#[derive(Debug, Clone, Default)]
+pub struct RenderOptions {
+    /// Target language code (e.g. `"es"`, `"en"`, `"fr"`). Defaults to the document's first language or `"en"`.
+    pub language: Option<String>,
+    /// Named palette or mode (e.g. `"dark"`, `"light"`).
+    pub palette: Option<String>,
+    /// Output width in pixels. Defaults to the document's native canvas width.
+    pub width: Option<u32>,
+    /// Output height in pixels. Defaults to the document's native canvas height.
+    pub height: Option<u32>,
+}
+
+/// Rendered straight-alpha `RGBA8` image (`width * height * 4` bytes).
+#[derive(Debug, Clone)]
+pub struct RenderedImage {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+}
+
+impl RenderedImage {
+    /// Encode the rendered RGBA8 buffer into PNG bytes.
+    pub fn encode_png(&self) -> Result<Vec<u8>, RenderError> {
+        let mut out = Vec::new();
+        {
+            let mut encoder = png::Encoder::new(&mut out, self.width, self.height);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder
+                .write_header()
+                .map_err(|e| RenderError::PngEncode(e.to_string()))?;
+            writer
+                .write_image_data(&self.rgba)
+                .map_err(|e| RenderError::PngEncode(e.to_string()))?;
+        }
+        Ok(out)
+    }
+}
+
+/// A parsed, verified `.oim.png` document ready for fast multilingual rendering.
+pub struct OimDocument {
+    metadata: Value,
+    security: SecurityStatus,
+    base_pixmap: Option<Pixmap>,
+    canvas_width: u32,
+    canvas_height: u32,
+    languages: Vec<String>,
+}
+
+impl OimDocument {
+    /// Open and cryptographically verify an `.oim.png` file from raw bytes.
+    ///
+    /// Refuses files whose signature or image seal is invalid (`oim::is_refused`).
+    pub fn from_bytes(png_bytes: &[u8]) -> Result<Self, RenderError> {
+        Self::from_bytes_with_policy(png_bytes, true)
+    }
+
+    /// Open an `.oim.png` file, optionally allowing unverified/tampered files when `enforce_security` is `false`.
+    pub fn from_bytes_with_policy(
+        png_bytes: &[u8],
+        enforce_security: bool,
+    ) -> Result<Self, RenderError> {
+        let extraction = oim::extract(png_bytes).map_err(RenderError::Extract)?;
+        let security = oim::verify(&extraction, SystemTime::now());
+        if enforce_security && oim::is_refused(security) {
+            return Err(RenderError::Refused(security));
+        }
+
+        let base_pixmap = decode_png_pixmap(png_bytes);
+        let meta = extraction.metadata;
+
+        let (cw, ch) = extract_canvas_size(&meta, base_pixmap.as_ref())
+            .ok_or(RenderError::InvalidCanvas)?;
+        let languages = extract_languages(&meta);
+
+        Ok(Self {
+            metadata: meta,
+            security,
+            base_pixmap,
+            canvas_width: cw,
+            canvas_height: ch,
+            languages,
+        })
+    }
+
+    /// Native canvas width in pixels.
+    pub fn width(&self) -> u32 {
+        self.canvas_width
+    }
+
+    /// Native canvas height in pixels.
+    pub fn height(&self) -> u32 {
+        self.canvas_height
+    }
+
+    /// Languages declared or detected in this document.
+    pub fn languages(&self) -> &[String] {
+        &self.languages
+    }
+
+    /// Cryptographic verification status returned by `oim::verify`.
+    pub fn security_status(&self) -> SecurityStatus {
+        self.security
+    }
+
+    /// Re-edit permission declared in the file metadata.
+    pub fn reedit_permission(&self) -> ReeditPermission {
+        oim::reedit_permission(&self.metadata)
+    }
+
+    /// Render the document into a straight `RGBA8` buffer.
+    pub fn render(&self, options: &RenderOptions) -> Result<RenderedImage, RenderError> {
+        let out_w = options.width.unwrap_or(self.canvas_width);
+        let out_h = options.height.unwrap_or(self.canvas_height);
+        if out_w == 0 || out_h == 0 || out_w > 8192 || out_h > 8192 {
+            return Err(RenderError::InvalidCanvas);
+        }
+
+        let mut pixmap = Pixmap::new(out_w, out_h).ok_or(RenderError::InvalidCanvas)?;
+        let sx = out_w as f32 / self.canvas_width as f32;
+        let sy = out_h as f32 / self.canvas_height as f32;
+        let root_tf = Transform::from_scale(sx, sy);
+
+        let colors = ColorContext::from_document(&self.metadata, options.palette.as_deref());
+        let active_lang = resolve_active_language(&self.languages, options.language.as_deref());
+
+        let layers = self
+            .metadata
+            .get("layers")
+            .and_then(Value::as_array)
+            .map(Vec::as_slice)
+            .unwrap_or(&[]);
+
+        let has_base = has_base_layer(layers);
+
+        // Paint canvas background fills unless an `oim:base` layer carries the baked canvas.
+        if !has_base
+            && let Some(canvas) = self.metadata.get("canvas")
+            && let Some(fills) = canvas.get("fills").and_then(Value::as_array)
+            && let Some(rect) = Rect::from_xywh(
+                0.0,
+                0.0,
+                self.canvas_width as f32,
+                self.canvas_height as f32,
+            )
+        {
+            let path = PathBuilder::from_rect(rect);
+            for fill in fills {
+                if let Some(paint) = build_paint(
+                    fill,
+                    &colors,
+                    self.canvas_width as f32,
+                    self.canvas_height as f32,
+                    1.0,
+                ) {
+                    pixmap.fill_path(&path, &paint, FillRule::Winding, root_tf, None);
+                }
+            }
+        }
+
+        let mut font_system = build_font_system(&self.metadata);
+        let mut swash_cache = SwashCache::new();
+
+        for layer in layers {
+            self.render_layer(
+                &mut pixmap,
+                &mut font_system,
+                &mut swash_cache,
+                layer,
+                &active_lang,
+                &colors,
+                root_tf,
+                1.0,
+            );
+        }
+
+        Ok(RenderedImage {
+            width: out_w,
+            height: out_h,
+            rgba: pixmap_to_straight_rgba(&pixmap),
+        })
+    }
+
+    /// Render the document directly to PNG bytes.
+    pub fn render_png(&self, options: &RenderOptions) -> Result<Vec<u8>, RenderError> {
+        self.render(options)?.encode_png()
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_layer(
+        &self,
+        pixmap: &mut Pixmap,
+        font_system: &mut cosmic_text::FontSystem,
+        swash_cache: &mut SwashCache,
+        layer: &Value,
+        lang: &str,
+        colors: &ColorContext,
+        parent_tf: Transform,
+        parent_opacity: f32,
+    ) {
+        if layer.get("visible").and_then(Value::as_bool) == Some(false) {
+            return;
+        }
+        // Language filter: if `languages` is present on a layer, render only when active lang matches.
+        if let Some(layer_langs) = layer.get("languages").and_then(Value::as_array)
+            && !layer_langs.is_empty()
+            && !layer_langs
+                .iter()
+                .filter_map(Value::as_str)
+                .any(|l| same_language(l, lang))
+        {
+            return;
+        }
+
+        let opacity = parent_opacity
+            * layer
+                .get("opacity")
+                .and_then(Value::as_f64)
+                .map(|v| v as f32)
+                .unwrap_or(1.0);
+        if opacity <= 0.0 {
+            return;
+        }
+
+        let box_val = layer.get("box");
+        let x = box_val.and_then(|b| b.get("x")).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let y = box_val.and_then(|b| b.get("y")).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let w = box_val
+            .and_then(|b| b.get("width"))
+            .and_then(Value::as_f64)
+            .unwrap_or(self.canvas_width as f64) as f32;
+        let h = box_val
+            .and_then(|b| b.get("height"))
+            .and_then(Value::as_f64)
+            .unwrap_or(self.canvas_height as f64) as f32;
+        let rotation = box_val
+            .and_then(|b| b.get("rotation"))
+            .and_then(Value::as_f64)
+            .unwrap_or(0.0) as f32;
+
+        let mut tf = parent_tf.pre_translate(x, y);
+        if rotation.abs() > f32::EPSILON {
+            tf = tf.pre_rotate_at(rotation, w * 0.5, h * 0.5);
+        }
+
+        let layer_type = layer.get("type").and_then(Value::as_str).unwrap_or("");
+        match layer_type {
+            "group" => {
+                if let Some(children) = layer.get("children").and_then(Value::as_array) {
+                    for child in children {
+                        self.render_layer(
+                            pixmap,
+                            font_system,
+                            swash_cache,
+                            child,
+                            lang,
+                            colors,
+                            tf,
+                            opacity,
+                        );
+                    }
+                }
+            }
+            "image" => {
+                if let Some(img) = layer.get("image") {
+                    let src_str = resolve_image_src(img.get("src"), lang);
+                    let fit = img.get("fit").and_then(Value::as_str).unwrap_or("cover");
+                    if src_str == Some("oim:base") {
+                        if let Some(base) = self.base_pixmap.as_ref() {
+                            draw_fitted_pixmap(pixmap, base, w, h, fit, tf, opacity);
+                        }
+                    } else if let Some(uri) = src_str
+                        && uri.starts_with("data:image/")
+                        && let Some(pm) = decode_data_uri_pixmap(uri)
+                    {
+                        draw_fitted_pixmap(pixmap, &pm, w, h, fit, tf, opacity);
+                    }
+                }
+            }
+            "shape" => {
+                if let Some(geom) = layer.get("geometry") {
+                    if geom.get("kind").and_then(Value::as_str) == Some("paths") {
+                        let fills = layer.get("fills").and_then(Value::as_array).map(Vec::as_slice);
+                        render_svg_paths(pixmap, geom, fills, colors, w, h, tf, opacity);
+                    } else if let Some(path) = build_shape_path(geom, layer.get("corners"), w, h) {
+                        paint_shape(pixmap, &path, layer, colors, w, h, tf, opacity);
+                    }
+                }
+            }
+            "text" => {
+                render_text_layer(
+                    pixmap,
+                    font_system,
+                    swash_cache,
+                    layer,
+                    lang,
+                    colors,
+                    w,
+                    h,
+                    tf,
+                    opacity,
+                );
+            }
+            _ => {}
+        }
+    }
+}
+
+fn extract_canvas_size(meta: &Value, base: Option<&Pixmap>) -> Option<(u32, u32)> {
+    if let Some(canvas) = meta.get("canvas") {
+        let w = canvas.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
+        let h = canvas.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
+        if w > 0 && h > 0 {
+            return Some((w, h));
+        }
+    }
+    base.map(|pm| (pm.width(), pm.height()))
+}
+
+fn extract_languages(meta: &Value) -> Vec<String> {
+    if let Some(arr) = meta.get("languages").and_then(Value::as_array) {
+        let langs: Vec<String> = arr
+            .iter()
+            .filter_map(Value::as_str)
+            .map(ToString::to_string)
+            .collect();
+        if !langs.is_empty() {
+            return langs;
+        }
+    }
+    vec![DEFAULT_LANGUAGE.to_string()]
+}
+
+fn has_base_layer(layers: &[Value]) -> bool {
+    layers.iter().any(|l| {
+        if l.get("type").and_then(Value::as_str) == Some("image")
+            && l.get("image")
+                .and_then(|i| i.get("src"))
+                .and_then(Value::as_str)
+                == Some("oim:base")
+        {
+            return true;
+        }
+        l.get("children")
+            .and_then(Value::as_array)
+            .is_some_and(|c| has_base_layer(c))
+    })
+}
+
+fn resolve_image_src<'a>(src: Option<&'a Value>, lang: &str) -> Option<&'a str> {
+    match src? {
+        Value::String(s) => Some(s.as_str()),
+        Value::Object(obj) => {
+            if let Some(modes) = obj.get("modes").and_then(Value::as_object)
+                && let Some(v) = modes.get(lang).and_then(Value::as_str)
+            {
+                return Some(v);
+            }
+            obj.get("value").and_then(Value::as_str)
+        }
+        _ => None,
+    }
+}
+
+fn same_language(a: &str, b: &str) -> bool {
+    if a.eq_ignore_ascii_case(b) {
+        return true;
+    }
+    let pa = a.split('-').next().unwrap_or(a);
+    let pb = b.split('-').next().unwrap_or(b);
+    pa.eq_ignore_ascii_case(pb)
+}
+
+fn resolve_active_language(available: &[String], requested: Option<&str>) -> String {
+    if let Some(req) = requested {
+        if let Some(exact) = available.iter().find(|l| l.eq_ignore_ascii_case(req)) {
+            return exact.clone();
+        }
+        if let Some(primary) = available.iter().find(|l| same_language(l, req)) {
+            return primary.clone();
+        }
+        return req.to_string();
+    }
+    available
+        .first()
+        .cloned()
+        .unwrap_or_else(|| DEFAULT_LANGUAGE.to_string())
+}

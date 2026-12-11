@@ -1,0 +1,22 @@
+# Copyright (c) 2026 Xue Studios LLC
+# SPDX-License-Identifier: Apache-2.0
+
+[package]
+name = "oim-ffi"
+description = "C ABI shared/static library (liboim + oim.h) for rendering signed .oim.png images in C, C++, C#, Swift, Python and game engines"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+publish = false
+
+[lib]
+name = "oim"
+crate-type = ["cdylib", "staticlib", "rlib"]
+
+[dependencies]
+oim-render = { path = "../oim-render" }
+
+[lints]
+workspace = true

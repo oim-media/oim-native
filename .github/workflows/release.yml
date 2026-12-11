@@ -1,0 +1,102 @@
+# Copyright (c) 2026 Xue Studios LLC
+# SPDX-License-Identifier: Apache-2.0
+
+name: release
+
+on:
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        type: string
+      crates:
+        description: 'Publish oim-render to crates.io (requires OIDC trusted publisher)'
+        type: boolean
+        default: false
+      binaries:
+        description: 'Build and upload liboim binaries + oim.h to GitHub Release'
+        type: boolean
+        default: true
+
+permissions:
+  contents: read
+
+jobs:
+  build-binaries:
+    if: inputs.binaries
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x64
+          - os: ubuntu-latest
+            target: linux-x64
+          - os: macos-latest
+            target: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo test --workspace
+      - run: cargo build --release --package oim-ffi
+      - name: Package liboim (Windows)
+        if: matrix.target == 'windows-x64'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force dist/include, dist/lib | Out-Null
+          Copy-Item include/oim.h dist/include/
+          Copy-Item CMakeLists.txt, LICENSE, NOTICE dist/
+          Copy-Item target/release/oim.dll, target/release/oim.dll.lib, target/release/oim.lib dist/lib/
+          Compress-Archive -Path dist/* -DestinationPath "liboim-${{ matrix.target }}.zip"
+      - name: Package liboim (Unix)
+        if: matrix.target != 'windows-x64'
+        run: |
+          mkdir -p dist/include dist/lib
+          cp include/oim.h dist/include/
+          cp CMakeLists.txt LICENSE NOTICE dist/
+          cp target/release/liboim.* dist/lib/
+          tar -czf "liboim-${{ matrix.target }}.tar.gz" -C dist .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: liboim-${{ matrix.target }}
+          path: liboim-${{ matrix.target }}.*
+
+  publish-release:
+    needs: build-binaries
+    if: inputs.binaries
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "OIM Native $TAG" --generate-notes
+          gh release upload "$TAG" artifacts/* -R "$GITHUB_REPOSITORY" --clobber
+
+  publish-crates:
+    if: inputs.crates
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: rust-lang/crates-io-auth-action@v1
+        id: auth
+      - run: cargo publish -p oim-render
+        env:
+          CARGO_REGISTRY_TOKEN: ${{ steps.auth.outputs.token }}
