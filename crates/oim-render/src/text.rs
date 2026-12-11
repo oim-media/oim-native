@@ -301,30 +301,59 @@ pub fn render_text_layer(
         }
     });
 
-    // If text uses a gradient fill, apply gradient clipped by the rendered glyph alpha mask
-    if let Some(gfill) = gradient_fill
-        && let Some(paint) = build_paint(gfill, colors, render_w as f32, render_h as f32, layer_opacity)
-        && let Some(mut grad_pm) = Pixmap::new(render_w, render_h)
-        && let Some(rect) = Rect::from_xywh(0.0, 0.0, render_w as f32, render_h as f32)
-    {
-        let path = PathBuilder::from_rect(rect);
-        grad_pm.fill_path(&path, &paint, FillRule::Winding, Transform::identity(), None);
-        let gdata = grad_pm.data();
-        let ldata = local.data_mut();
-        for (gp, lp) in gdata
-            .as_chunks::<4>()
-            .0
-            .iter()
-            .zip(ldata.as_chunks_mut::<4>().0.iter_mut())
-        {
-            let a = lp[3] as u16;
-            if a == 0 {
-                continue;
+    // If text uses a gradient fill, apply gradient across the actual rendered text height (matching CSS background-clip: text)
+    if let Some(gfill) = gradient_fill {
+        let mut min_y = render_h;
+        let mut max_y = 0u32;
+        let ldata_ro = local.data();
+        for y in 0..render_h {
+            let row_start = (y * render_w * 4) as usize;
+            let row_end = row_start + (render_w * 4) as usize;
+            if ldata_ro[row_start..row_end]
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|px| px[3] > 0)
+            {
+                min_y = min_y.min(y);
+                max_y = max_y.max(y + 1);
             }
-            lp[0] = ((gp[0] as u16 * a + 127) / 255) as u8;
-            lp[1] = ((gp[1] as u16 * a + 127) / 255) as u8;
-            lp[2] = ((gp[2] as u16 * a + 127) / 255) as u8;
-            lp[3] = ((gp[3] as u16 * a + 127) / 255) as u8;
+        }
+        let grad_y = if min_y < max_y { min_y as f32 } else { 0.0 };
+        let grad_h = if min_y < max_y {
+            (max_y - min_y) as f32
+        } else {
+            (box_h * scale).max(font_size * scale)
+        };
+        if let Some(paint) = build_paint(gfill, colors, render_w as f32, grad_h, layer_opacity)
+            && let Some(mut grad_pm) = Pixmap::new(render_w, render_h)
+            && let Some(rect) = Rect::from_xywh(0.0, 0.0, render_w as f32, grad_h)
+        {
+            let path = PathBuilder::from_rect(rect);
+            grad_pm.fill_path(
+                &path,
+                &paint,
+                FillRule::Winding,
+                Transform::from_translate(0.0, grad_y),
+                None,
+            );
+            let gdata = grad_pm.data();
+            let ldata = local.data_mut();
+            for (gp, lp) in gdata
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .zip(ldata.as_chunks_mut::<4>().0.iter_mut())
+            {
+                let a = lp[3] as u16;
+                if a == 0 {
+                    continue;
+                }
+                lp[0] = ((gp[0] as u16 * a + 127) / 255) as u8;
+                lp[1] = ((gp[1] as u16 * a + 127) / 255) as u8;
+                lp[2] = ((gp[2] as u16 * a + 127) / 255) as u8;
+                lp[3] = ((gp[3] as u16 * a + 127) / 255) as u8;
+            }
         }
     }
 
