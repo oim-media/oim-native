@@ -66,7 +66,7 @@ free(rgba);
 oim_free(doc);
 ```
 
-See [`examples/c/render_card.c`](examples/c/render_card.c) for a complete runnable program.
+See [`examples/c/render_card.c`](examples/c/render_card.c) for a minimal C CLI program, [`examples/csharp/`](examples/csharp/README.md) for a reusable C# `.NET` wrapper (`OimNative.cs` + WinForms app consuming `oim.dll`), and [`examples/store-demo/`](examples/store-demo/README.md) for a cross-platform native store/launcher demo (Rust + `egui`, zero WebView).
 
 ---
 

@@ -1,5 +1,7 @@
-/target
+**/target/
 /build
+**/bin/
+**/obj/
 *.png
 !tests/fixtures/*.png
 .DS_Store
