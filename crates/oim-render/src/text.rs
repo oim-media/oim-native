@@ -401,7 +401,7 @@ pub fn render_text_layer(
     {
         let mut dp = tiny_skia::Paint::default();
         dp.set_color(fill_color);
-        let thick = (font_size * scale * 0.08).max(1.5);
+        let thick = (font_size * scale * 0.075).max(1.5);
         for run in buffer.layout_runs() {
             let x0 = body_offset_x + run.glyphs.first().map_or(0.0, |g| g.x);
             let x1 = body_offset_x + run.glyphs.last().map_or(0.0, |g| g.x + g.w);
@@ -409,7 +409,7 @@ pub fn render_text_layer(
                 continue;
             }
             if dec.contains("underline") {
-                let y = body_offset_y + run.line_y + font_size * scale * 0.12;
+                let y = body_offset_y + run.line_y + font_size * scale * 0.06;
                 if let Some(rect) = Rect::from_xywh(x0, y, x1 - x0, thick) {
                     local.fill_path(&PathBuilder::from_rect(rect), &dp, FillRule::Winding, Transform::identity(), None);
                 }
