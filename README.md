@@ -34,8 +34,9 @@ Built for native desktop launchers, storefronts, game engines, and tools in **Ru
 
 | Target | Artifact | Where to get it |
 |---|---|---|
-| **Rust** | [`oim-render`](crates/oim-render) | Crate built on [`oim-media`](https://crates.io/crates/oim-media), `tiny-skia`, `cosmic-text`, and `resvg` |
-| **C / C++ / C# / Swift / Python** | [`liboim`](crates/oim-ffi) + [`include/oim.h`](include/oim.h) | Prebuilt `oim.dll`, `liboim.so`, `liboim.dylib` + `CMakeLists.txt` in [GitHub Releases](https://github.com/oim-media/oim-native/releases) |
+| **Rust** | [`oim-render`](crates/oim-render) | `cargo add oim-render` (built on [`oim-media`](https://crates.io/crates/oim-media), `tiny-skia`, `cosmic-text`, `resvg`) |
+| **C# / .NET / Unity** | [`Oim.Native`](bindings/dotnet/Oim.Native) | `dotnet add package Oim.Native` (`netstandard2.0` + `net8.0`, bundles `oim.dll` / `.so` / `.dylib`) |
+| **C / C++ / Swift / Python** | [`liboim`](crates/oim-ffi) + [`include/oim.h`](include/oim.h) | Prebuilt `oim.dll`, `liboim.so`, `liboim.dylib` + `CMakeLists.txt` in [GitHub Releases](https://github.com/oim-media/oim-native/releases) |
 
 ---
 

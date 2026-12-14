@@ -1,0 +1,30 @@
+<Project Sdk="Microsoft.NET.Sdk">
+
+  <PropertyGroup>
+    <TargetFrameworks>netstandard2.0;net8.0</TargetFrameworks>
+    <LangVersion>12.0</LangVersion>
+    <Nullable>enable</Nullable>
+    <ImplicitUsings>disable</ImplicitUsings>
+    <GenerateDocumentationFile>true</GenerateDocumentationFile>
+    <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
+
+    <PackageId>Oim.Native</PackageId>
+    <Version>0.2.1</Version>
+    <Authors>Xue Studios LLC</Authors>
+    <Company>Xue Studios LLC</Company>
+    <Description>Pure-native CPU renderer for signed, multilingual .oim.png interactive images (RGBA8 &amp; PNG, keyframe animations, hit-testing) — zero WebView. Bundles liboim for Windows x64, Linux x64, and macOS arm64.</Description>
+    <Copyright>Copyright (c) 2026 Xue Studios LLC</Copyright>
+    <PackageLicenseExpression>Apache-2.0</PackageLicenseExpression>
+    <PackageProjectUrl>https://oim.media</PackageProjectUrl>
+    <RepositoryUrl>https://github.com/oim-media/oim-native</RepositoryUrl>
+    <RepositoryType>git</RepositoryType>
+    <PackageTags>oim;image;multilingual;native;renderer;rgba;png;graphics;zero-webview;winui;wpf;unity</PackageTags>
+    <PackageReadmeFile>README.md</PackageReadmeFile>
+  </PropertyGroup>
+
+  <ItemGroup>
+    <None Include="README.md" Pack="true" PackagePath="\" />
+    <None Include="runtimes\**" Pack="true" PackagePath="runtimes\" CopyToOutputDirectory="PreserveNewest" Condition="Exists('runtimes')" />
+  </ItemGroup>
+
+</Project>

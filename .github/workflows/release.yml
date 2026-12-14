@@ -15,9 +15,13 @@ on:
         type: boolean
         default: false
       binaries:
-        description: 'Build and upload liboim binaries + oim.h to GitHub Release'
+        description: 'Build and upload liboim binaries + oim.h + Oim.Native.nupkg to GitHub Release'
         type: boolean
         default: true
+      nuget:
+        description: 'Publish Oim.Native to NuGet.org (requires NUGET_API_KEY secret)'
+        type: boolean
+        default: false
 
 permissions:
   contents: read
@@ -83,6 +87,53 @@ jobs:
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
             || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "OIM Native $TAG" --generate-notes
           gh release upload "$TAG" artifacts/* -R "$GITHUB_REPOSITORY" --clobber
+
+  pack-nuget:
+    needs: build-binaries
+    if: inputs.binaries || inputs.nuget
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Stage multi-OS native libraries into Oim.Native/runtimes
+        run: |
+          mkdir -p bindings/dotnet/Oim.Native/runtimes/win-x64/native \
+                   bindings/dotnet/Oim.Native/runtimes/linux-x64/native \
+                   bindings/dotnet/Oim.Native/runtimes/osx-arm64/native
+          unzip -j artifacts/liboim-windows-x64.zip 'lib/oim.dll' -d bindings/dotnet/Oim.Native/runtimes/win-x64/native
+          tar -xzf artifacts/liboim-linux-x64.tar.gz -C bindings/dotnet/Oim.Native/runtimes/linux-x64/native --strip-components=1 lib/liboim.so
+          tar -xzf artifacts/liboim-macos-arm64.tar.gz -C bindings/dotnet/Oim.Native/runtimes/osx-arm64/native --strip-components=1 lib/liboim.dylib
+      - name: Pack Oim.Native NuGet package
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          VERSION="${TAG#v}"
+          dotnet pack bindings/dotnet/Oim.Native/Oim.Native.csproj -c Release -p:Version="$VERSION" -o nupkg
+      - name: Upload .nupkg to GitHub Release
+        if: inputs.binaries
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "OIM Native $TAG" --generate-notes
+          gh release upload "$TAG" nupkg/*.nupkg -R "$GITHUB_REPOSITORY" --clobber
+      - name: Push Oim.Native to NuGet.org
+        if: inputs.nuget
+        env:
+          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
+        run: |
+          dotnet nuget push nupkg/*.nupkg --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
 
   publish-crates:
     if: inputs.crates

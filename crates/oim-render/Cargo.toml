@@ -7,6 +7,7 @@ description = "Pure-Rust CPU renderer for signed .oim.png interactive images (mu
 version.workspace = true
 edition.workspace = true
 license.workspace = true
+readme = "../../README.md"
 repository.workspace = true
 homepage.workspace = true
 keywords = ["oim", "image", "renderer", "multilingual", "graphics"]
