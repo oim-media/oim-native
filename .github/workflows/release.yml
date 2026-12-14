@@ -110,10 +110,13 @@ jobs:
         run: |
           mkdir -p bindings/dotnet/Oim.Native/runtimes/win-x64/native \
                    bindings/dotnet/Oim.Native/runtimes/linux-x64/native \
-                   bindings/dotnet/Oim.Native/runtimes/osx-arm64/native
+                   bindings/dotnet/Oim.Native/runtimes/osx-arm64/native \
+                   /tmp/oim-linux /tmp/oim-macos
           unzip -j artifacts/liboim-windows-x64.zip 'lib/oim.dll' -d bindings/dotnet/Oim.Native/runtimes/win-x64/native
-          tar -xzf artifacts/liboim-linux-x64.tar.gz -C bindings/dotnet/Oim.Native/runtimes/linux-x64/native --strip-components=1 lib/liboim.so
-          tar -xzf artifacts/liboim-macos-arm64.tar.gz -C bindings/dotnet/Oim.Native/runtimes/osx-arm64/native --strip-components=1 lib/liboim.dylib
+          tar -xzf artifacts/liboim-linux-x64.tar.gz -C /tmp/oim-linux
+          cp /tmp/oim-linux/lib/liboim.so bindings/dotnet/Oim.Native/runtimes/linux-x64/native/
+          tar -xzf artifacts/liboim-macos-arm64.tar.gz -C /tmp/oim-macos
+          cp /tmp/oim-macos/lib/liboim.dylib bindings/dotnet/Oim.Native/runtimes/osx-arm64/native/
       - name: Pack Oim.Native NuGet package
         env:
           TAG: ${{ inputs.tag }}
