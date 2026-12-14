@@ -156,8 +156,7 @@ impl NativeViewerApp {
             return;
         };
         let start = Instant::now();
-        let max_w = if self.playing { 720 } else { 1280 };
-        let w = work.doc.width().min(max_w);
+        let w = work.doc.width().min(1280);
         let h = ((work.doc.height() as f32 / work.doc.width().max(1) as f32) * w as f32)
             .round()
             .max(1.0) as u32;

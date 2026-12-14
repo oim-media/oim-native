@@ -14,7 +14,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tiny_skia::{Color, Pixmap, PixmapPaint, Transform};
 
 pub type ArtisticCache = Mutex<HashMap<(u64, u32, u32), Arc<Pixmap>>>;
@@ -150,10 +150,18 @@ fn artistic_text_lines(text: &str, font_size: f32, line_height: f32) -> Vec<(Str
         .collect()
 }
 
-/// Build a `usvg::fontdb::Database` containing system fonts plus all embedded document fonts.
+fn base_system_svg_fontdb() -> &'static resvg::usvg::fontdb::Database {
+    static BASE: OnceLock<resvg::usvg::fontdb::Database> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let mut db = resvg::usvg::fontdb::Database::new();
+        db.load_system_fonts();
+        db
+    })
+}
+
+/// Build a `usvg::fontdb::Database` containing cached system fonts plus all embedded document fonts.
 pub fn build_svg_fontdb(meta: &Value) -> Arc<resvg::usvg::fontdb::Database> {
-    let mut db = resvg::usvg::fontdb::Database::new();
-    db.load_system_fonts();
+    let mut db = base_system_svg_fontdb().clone();
     if let Some(fonts) = meta.get("fonts").and_then(Value::as_array) {
         for font in fonts {
             if let Some(b64) = font.get("data").and_then(Value::as_str)
