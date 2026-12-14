@@ -96,29 +96,48 @@ pub fn decode_png_pixmap(bytes: &[u8]) -> Option<Pixmap> {
     Some(pixmap)
 }
 
-/// Convert premultiplied `Pixmap` bytes back to straight RGBA8 (standard for GPU textures & PNG).
-pub fn pixmap_to_straight_rgba(pixmap: &Pixmap) -> Vec<u8> {
+/// Precomputed fixed-point reciprocal table for un-premultiplying alpha (`round(255 * 65536 / a)`).
+const fn build_inv_alpha_lut() -> [u32; 256] {
+    let mut lut = [0u32; 256];
+    let mut a = 1usize;
+    while a < 256 {
+        lut[a] = ((255u32 << 16) + (a as u32 / 2)) / a as u32;
+        a += 1;
+    }
+    lut
+}
+
+static INV_ALPHA_LUT: [u32; 256] = build_inv_alpha_lut();
+
+/// Convert premultiplied `Pixmap` bytes into a caller-provided straight RGBA8 slice (zero alloc).
+pub fn pixmap_to_straight_rgba_into(pixmap: &Pixmap, out: &mut [u8]) {
     let src = pixmap.data();
-    let mut out = vec![0u8; src.len()];
-    for (s, d) in src
+    let n = src.len().min(out.len());
+    for (s, d) in src[..n]
         .as_chunks::<4>()
         .0
         .iter()
-        .zip(out.as_chunks_mut::<4>().0.iter_mut())
+        .zip(out[..n].as_chunks_mut::<4>().0.iter_mut())
     {
         let a = s[3];
-        if a == 0 {
-            d.copy_from_slice(&[0, 0, 0, 0]);
-        } else if a == 255 {
+        if a == 255 {
             d.copy_from_slice(s);
+        } else if a == 0 {
+            d.copy_from_slice(&[0, 0, 0, 0]);
         } else {
-            let af = a as f32 / 255.0;
-            d[0] = ((s[0] as f32 / af).round().clamp(0.0, 255.0)) as u8;
-            d[1] = ((s[1] as f32 / af).round().clamp(0.0, 255.0)) as u8;
-            d[2] = ((s[2] as f32 / af).round().clamp(0.0, 255.0)) as u8;
+            let inv = INV_ALPHA_LUT[a as usize];
+            d[0] = (((s[0] as u32 * inv + 32768) >> 16).min(255)) as u8;
+            d[1] = (((s[1] as u32 * inv + 32768) >> 16).min(255)) as u8;
+            d[2] = (((s[2] as u32 * inv + 32768) >> 16).min(255)) as u8;
             d[3] = a;
         }
     }
+}
+
+/// Convert premultiplied `Pixmap` bytes back to straight RGBA8 (standard for GPU textures & PNG).
+pub fn pixmap_to_straight_rgba(pixmap: &Pixmap) -> Vec<u8> {
+    let mut out = vec![0u8; pixmap.data().len()];
+    pixmap_to_straight_rgba_into(pixmap, &mut out);
     out
 }
 

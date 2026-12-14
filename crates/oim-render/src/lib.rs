@@ -26,7 +26,7 @@ use crate::geometry::{
 };
 use crate::paint::{
     build_paint, decode_data_uri_pixmap_cached, decode_png_pixmap, draw_fitted_pixmap,
-    pixmap_to_straight_rgba, resolve_resource,
+    pixmap_to_straight_rgba, pixmap_to_straight_rgba_into, resolve_resource,
 };
 use crate::text::{TextLayerCache, build_font_system, render_text_layer};
 use cosmic_text::{FontSystem, SwashCache};
@@ -152,8 +152,15 @@ impl OimDocument {
             return Err(RenderError::Refused(security));
         }
 
-        let base_pixmap = decode_png_pixmap(png_bytes);
         let meta = extraction.metadata;
+        // Lazy base PNG decode: skip decoding the full baked PNG when the document defines
+        // explicit canvas dimensions and never references `oim:base`.
+        let needs_base = extract_canvas_size(&meta, None).is_none() || metadata_uses_base(&meta);
+        let base_pixmap = if needs_base {
+            decode_png_pixmap(png_bytes)
+        } else {
+            None
+        };
 
         let (cw, ch) = extract_canvas_size(&meta, base_pixmap.as_ref())
             .ok_or(RenderError::InvalidCanvas)?;
@@ -226,6 +233,31 @@ impl OimDocument {
 
     /// Render the document into a straight `RGBA8` buffer.
     pub fn render(&self, options: &RenderOptions) -> Result<RenderedImage, RenderError> {
+        let pixmap = self.render_pixmap(options)?;
+        Ok(RenderedImage {
+            width: pixmap.width(),
+            height: pixmap.height(),
+            rgba: pixmap_to_straight_rgba(&pixmap),
+        })
+    }
+
+    /// Render the document directly into a caller-provided straight `RGBA8` slice
+    /// (`width * height * 4` bytes), avoiding per-frame output buffer allocation.
+    pub fn render_into(
+        &self,
+        options: &RenderOptions,
+        out_rgba: &mut [u8],
+    ) -> Result<(u32, u32), RenderError> {
+        let pixmap = self.render_pixmap(options)?;
+        let needed = pixmap.data().len();
+        if out_rgba.len() < needed {
+            return Err(RenderError::InvalidCanvas);
+        }
+        pixmap_to_straight_rgba_into(&pixmap, &mut out_rgba[..needed]);
+        Ok((pixmap.width(), pixmap.height()))
+    }
+
+    fn render_pixmap(&self, options: &RenderOptions) -> Result<Pixmap, RenderError> {
         let out_w = options.width.unwrap_or(self.canvas_width);
         let out_h = options.height.unwrap_or(self.canvas_height);
         if out_w == 0 || out_h == 0 || out_w > 8192 || out_h > 8192 {
@@ -345,11 +377,7 @@ impl OimDocument {
             );
         }
 
-        Ok(RenderedImage {
-            width: out_w,
-            height: out_h,
-            rgba: pixmap_to_straight_rgba(&pixmap),
-        })
+        Ok(pixmap)
     }
 
     /// Render the document directly to PNG bytes.
@@ -747,6 +775,15 @@ fn extract_languages(meta: &Value) -> Vec<String> {
         }
     }
     vec![DEFAULT_LANGUAGE.to_string()]
+}
+
+fn metadata_uses_base(meta: &Value) -> bool {
+    match meta {
+        Value::String(s) => s == "oim:base",
+        Value::Array(arr) => arr.iter().any(metadata_uses_base),
+        Value::Object(map) => map.values().any(metadata_uses_base),
+        _ => false,
+    }
 }
 
 fn has_base_layer(layers: &[Value]) -> bool {

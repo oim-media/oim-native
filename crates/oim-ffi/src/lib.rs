@@ -7,6 +7,7 @@ use oim_render::{OimDocument, OimError, RenderError, RenderOptions};
 use std::ffi::{CStr, CString};
 use std::os::raw::c_char;
 use std::ptr;
+use std::slice;
 
 /// Status codes returned by `liboim` C API functions.
 #[repr(C)]
@@ -222,15 +223,10 @@ pub unsafe extern "C" fn oim_render_rgba(
         time_ms: None,
     };
 
-    match inner.render(&opts) {
-        Ok(img) => {
-            if img.rgba.len() > out_rgba_len {
-                return OimStatus::ErrBufferTooSmall;
-            }
-            // SAFETY: caller guarantees `out_rgba` is writable for `out_rgba_len >= img.rgba.len()`.
-            unsafe { ptr::copy_nonoverlapping(img.rgba.as_ptr(), out_rgba, img.rgba.len()) };
-            OimStatus::Ok
-        }
+    // SAFETY: caller guarantees `out_rgba` is writable for `out_rgba_len >= needed`.
+    let out_slice = unsafe { slice::from_raw_parts_mut(out_rgba, needed) };
+    match inner.render_into(&opts, out_slice) {
+        Ok(_) => OimStatus::Ok,
         Err(e) => map_error(e),
     }
 }
@@ -344,15 +340,10 @@ pub unsafe extern "C" fn oim_render_rgba_at(
         time_ms: Some(time_ms),
     };
 
-    match inner.render(&opts) {
-        Ok(img) => {
-            if img.rgba.len() > out_rgba_len {
-                return OimStatus::ErrBufferTooSmall;
-            }
-            // SAFETY: caller guarantees `out_rgba` is writable for `out_rgba_len >= img.rgba.len()`.
-            unsafe { ptr::copy_nonoverlapping(img.rgba.as_ptr(), out_rgba, img.rgba.len()) };
-            OimStatus::Ok
-        }
+    // SAFETY: caller guarantees `out_rgba` is writable for `out_rgba_len >= needed`.
+    let out_slice = unsafe { slice::from_raw_parts_mut(out_rgba, needed) };
+    match inner.render_into(&opts, out_slice) {
+        Ok(_) => OimStatus::Ok,
         Err(e) => map_error(e),
     }
 }

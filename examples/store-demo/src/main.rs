@@ -49,7 +49,7 @@ enum BgEvent {
     WorkLoaded {
         seq: u64,
         title: String,
-        result: Result<(usize, OimDocument, oim_render::RenderedImage, f32), String>,
+        result: Result<(usize, Box<OimDocument>, oim_render::RenderedImage, f32), String>,
     },
 }
 
@@ -64,6 +64,8 @@ struct NativeViewerApp {
     dirty: bool,
     loading_work: Option<String>,
     preview_tex: Option<egui::TextureHandle>,
+    lang_blur_start: Option<Instant>,
+    lang_blur_tex: Option<egui::TextureHandle>,
     load_seq: u64,
     error_banner: Option<String>,
 
@@ -93,6 +95,8 @@ impl NativeViewerApp {
             dirty: false,
             loading_work: None,
             preview_tex: None,
+            lang_blur_start: None,
+            lang_blur_tex: None,
             load_seq: 0,
             error_banner: None,
             show_library: false,
@@ -317,7 +321,7 @@ impl NativeViewerApp {
         let preferred_lang = self.selected_lang.clone();
         let preferred_palette = self.selected_palette.clone();
         std::thread::spawn(move || {
-            let result = (|| -> Result<(usize, OimDocument, oim_render::RenderedImage, f32), String> {
+            let result = (|| -> Result<(usize, Box<OimDocument>, oim_render::RenderedImage, f32), String> {
                 let mut resp = ureq::get(&url)
                     .call()
                     .map_err(|e| format!("Download failed: {e}"))?;
@@ -359,7 +363,7 @@ impl NativeViewerApp {
                     })
                     .map_err(|e| format!("Initial render failed: {e}"))?;
                 let render_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                Ok((file_len, doc, rendered, render_ms))
+                Ok((file_len, Box::new(doc), rendered, render_ms))
             })();
             let _ = tx.send(BgEvent::WorkLoaded { seq, title, result });
             ctx.request_repaint();
@@ -414,7 +418,7 @@ impl NativeViewerApp {
                                 color_img,
                                 egui::TextureOptions::LINEAR,
                             );
-                            self.set_active_work(title, file_len, doc);
+                            self.set_active_work(title, file_len, *doc);
                             if let Some(work) = self.work.as_mut() {
                                 work.texture = Some(tex);
                                 work.last_render_ms = render_ms;
@@ -433,9 +437,18 @@ impl NativeViewerApp {
 impl eframe::App for NativeViewerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_bg(ctx);
-        if self.playing && !self.show_library && self.work.is_some() {
+        let minimized = ctx.input(|i| i.viewport().minimized == Some(true));
+        if self.playing && !minimized && !self.show_library && self.work.is_some() {
             self.dirty = true;
             ctx.request_repaint_after(std::time::Duration::from_millis(16));
+        }
+        if let Some(t0) = self.lang_blur_start {
+            if t0.elapsed().as_millis() < 180 {
+                ctx.request_repaint_after(std::time::Duration::from_millis(16));
+            } else {
+                self.lang_blur_start = None;
+                self.lang_blur_tex = None;
+            }
         }
         if self.dirty {
             self.rerender_work(ctx);
@@ -493,6 +506,30 @@ impl eframe::App for NativeViewerApp {
                                         .clicked()
                                         && !active
                                     {
+                                        // Soft blur transition (matching web <oim-player> language switch)
+                                        if let Ok(low) = work.doc.render(&RenderOptions {
+                                            language: Some(self.selected_lang.clone()),
+                                            palette: self.selected_palette.clone(),
+                                            width: Some(96),
+                                            height: Some(
+                                                ((work.doc.height() as f32 / work.doc.width().max(1) as f32) * 96.0)
+                                                    .round()
+                                                    .max(1.0) as u32,
+                                            ),
+                                            letterbox: false,
+                                            time_ms: None,
+                                        }) {
+                                            let img = egui::ColorImage::from_rgba_unmultiplied(
+                                                [low.width as usize, low.height as usize],
+                                                &low.rgba,
+                                            );
+                                            self.lang_blur_tex = Some(ctx.load_texture(
+                                                "oim-lang-blur",
+                                                img,
+                                                egui::TextureOptions::LINEAR,
+                                            ));
+                                            self.lang_blur_start = Some(Instant::now());
+                                        }
                                         self.selected_lang = lang.clone();
                                         self.dirty = true;
                                     }
@@ -634,6 +671,19 @@ impl NativeViewerApp {
                     .corner_radius(6.0)
                     .sense(egui::Sense::click()),
             );
+            if let (Some(t0), Some(blur_tex)) = (self.lang_blur_start, &self.lang_blur_tex) {
+                let p = (t0.elapsed().as_secs_f32() / 0.18).clamp(0.0, 1.0);
+                // Smooth ease-out fade from blurred previous language into sharp new language
+                let alpha = ((1.0 - p) * (1.0 - p) * 230.0).round() as u8;
+                if alpha > 0 {
+                    ui.painter().image(
+                        blur_tex.id(),
+                        resp.rect,
+                        egui::Rect::from_min_max(egui::pos2(0.0, 0.0), egui::pos2(1.0, 1.0)),
+                        egui::Color32::from_rgba_unmultiplied(255, 255, 255, alpha),
+                    );
+                }
+            }
             if resp.clicked()
                 && let Some(pos) = resp.interact_pointer_pos()
             {

@@ -14,7 +14,7 @@ use serde_json::Value;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use tiny_skia::{
     Color, FillRule, FilterQuality, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Transform,
 };
@@ -27,21 +27,30 @@ pub struct CachedTextLayer {
 
 pub type TextLayerCache = Mutex<HashMap<(u64, u32, u32), Arc<CachedTextLayer>>>;
 
+fn base_system_cosmic_db() -> &'static cosmic_text::fontdb::Database {
+    static BASE: OnceLock<cosmic_text::fontdb::Database> = OnceLock::new();
+    BASE.get_or_init(|| {
+        let mut db = cosmic_text::fontdb::Database::new();
+        db.load_system_fonts();
+        db
+    })
+}
+
 /// Build a `FontSystem` populated with all embedded fonts from the OIM document (WOFF/TTF/OTF)
-/// plus system fonts as fallback.
+/// plus cached system fonts as fallback (avoids rescanning OS font directories per document).
 pub fn build_font_system(meta: &Value) -> FontSystem {
-    let mut fs = FontSystem::new();
+    let mut db = base_system_cosmic_db().clone();
     if let Some(fonts) = meta.get("fonts").and_then(Value::as_array) {
         for font in fonts {
             if let Some(b64) = font.get("data").and_then(Value::as_str)
                 && let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
                 && let Some(sfnt) = decode_font_to_sfnt(&raw)
             {
-                fs.db_mut().load_font_data(sfnt);
+                db.load_font_data(sfnt);
             }
         }
     }
-    fs
+    FontSystem::new_with_locale_and_db("en-US".to_string(), db)
 }
 
 /// Render a `text` layer onto `pixmap` using `cosmic-text` (with per-layer pixmap + shadow cache).
