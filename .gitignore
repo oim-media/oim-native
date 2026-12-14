@@ -2,6 +2,8 @@
 /build
 **/bin/
 **/obj/
+**/__pycache__/
+*.pyc
 *.png
 !tests/fixtures/*.png
 !bindings/dotnet/Oim.Native/icon.png
