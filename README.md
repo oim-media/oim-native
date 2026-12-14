@@ -14,9 +14,9 @@
 Render **one signed, multilingual `.oim.png`** directly to **`RGBA8`** GPU textures or **PNG** on Windows, macOS, and Linux — **zero WebView, zero browser, zero extra network requests**.
 
 <p align="center">
-  <img src="assets/demo-store.gif" alt="Animated OIM store poster rendered natively in Spanish and English with blur language switch by oim-render (0 WebView, 7.7 ms/frame)" width="760" />
+  <img src="docs/oim-native-demo.gif" alt="One .oim.png rendered natively in Spanish, English, French, German, and Portuguese by oim-render with zero WebView" width="380" />
   <br />
-  <sub><em>Live animated <code>.oim.png</code> poster rendered directly to RGBA by <code>oim-render</code> — smooth language-switch blur, 7.7 ms/frame at 1080×1350, zero WebView.</em></sub>
+  <sub><em>One single <code>.oim.png</code> file rendered in 5 languages directly by <code>oim-render</code> (pure Rust CPU renderer, zero browser).</em></sub>
 </p>
 
 ## Why OIM Native?
@@ -27,18 +27,7 @@ Render **one signed, multilingual `.oim.png`** directly to **`RGBA8`** GPU textu
 | **Runtime footprint** | Electron / CEF / WebView2 (~100+ MB) | **`~5 MB` DLL/SO/DYLIB, 0 WebView** |
 | **Open & frame time** | Extra CDN fetch + browser startup | **5.4 ms open · 7.7 ms/frame (~130 FPS at 1080×1350)** |
 | **Integrity** | Unsigned pixels | **Offline ECDSA P-256 + image seal** |
-| **Visual conformance** | Manual per-platform re-layout | **48 / 48 OIM 2.0 vectors PASS (Windows & Linux)** |
 | **Fallback** | — | Valid standard PNG anywhere |
-
-<p align="center">
-  <img src="assets/demo-mark.gif" alt="Mark OIM card switching between Spanish and English natively with zero WebView" width="640" />
-</p>
-
-### 1:1 Web vs Native Visual Parity
-
-<p align="center">
-  <img src="assets/demo-parity.png" alt="Side-by-side comparison of OIM 2.0 Web Goldens vs Native Rust oim-render showing 0.000% pixel diff across 48/48 vectors" width="860" />
-</p>
 
 Built for native desktop launchers, storefronts, game engines, and tools in **Rust, C, C++, C# (.NET / WinUI / WPF / Unity), Swift, Python, Qt, Unreal, and Godot**.
 
