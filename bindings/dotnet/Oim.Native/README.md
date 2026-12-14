@@ -1,4 +1,4 @@
-# Oim.Native
+# OimMedia.Native
 
 Pure-native .NET renderer for signed, multilingual `.oim.png` interactive images — **zero WebView, zero browser, zero extra HTTP requests**.
 

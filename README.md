@@ -2,7 +2,7 @@
 
 [![ci](https://github.com/oim-media/oim-native/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/oim-media/oim-native/actions/workflows/ci.yml)
 [![crates.io](https://img.shields.io/crates/v/oim-render)](https://crates.io/crates/oim-render)
-[![nuget](https://img.shields.io/nuget/v/Oim.Native)](https://www.nuget.org/packages/Oim.Native)
+[![nuget](https://img.shields.io/nuget/v/OimMedia.Native)](https://www.nuget.org/packages/OimMedia.Native)
 [![release](https://img.shields.io/github/v/release/oim-media/oim-native?label=release)](https://github.com/oim-media/oim-native/releases)
 [![binary](https://img.shields.io/badge/liboim-~5%20MB%20%C2%B7%200%20WebView-f59e0b)](https://github.com/oim-media/oim-native/releases)
 [![parity](https://img.shields.io/badge/OIM%202.0%20parity-48%2F48%20vectors%20(100%25)-10b981)](crates/oim-render/examples/parity_render.rs)
@@ -37,7 +37,7 @@ Built for native desktop launchers, storefronts, game engines, and tools in **Ru
 | Target | Artifact | Where to get it |
 |---|---|---|
 | **Rust** | [`oim-render`](crates/oim-render) | `cargo add oim-render` (built on [`oim-media`](https://crates.io/crates/oim-media), `tiny-skia`, `cosmic-text`, `resvg`) |
-| **C# / .NET / Unity** | [`Oim.Native`](bindings/dotnet/Oim.Native) | `dotnet add package Oim.Native` (`netstandard2.0` + `net8.0`, bundles `oim.dll` / `.so` / `.dylib`) |
+| **C# / .NET / Unity** | [`OimMedia.Native`](bindings/dotnet/Oim.Native) | `dotnet add package OimMedia.Native` (`netstandard2.0` + `net8.0`, bundles `oim.dll` / `.so` / `.dylib`) |
 | **C / C++ / Swift / Python** | [`liboim`](crates/oim-ffi) + [`include/oim.h`](include/oim.h) | Prebuilt `oim.dll`, `liboim.so`, `liboim.dylib` + `CMakeLists.txt` in [GitHub Releases](https://github.com/oim-media/oim-native/releases) |
 
 ---

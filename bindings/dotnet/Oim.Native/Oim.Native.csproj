@@ -8,7 +8,7 @@
     <GenerateDocumentationFile>true</GenerateDocumentationFile>
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
 
-    <PackageId>Oim.Native</PackageId>
+    <PackageId>OimMedia.Native</PackageId>
     <Version>0.2.3</Version>
     <Authors>Xue Studios LLC</Authors>
     <Company>Xue Studios LLC</Company>
