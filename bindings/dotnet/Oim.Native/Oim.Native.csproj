@@ -9,7 +9,7 @@
     <TreatWarningsAsErrors>true</TreatWarningsAsErrors>
 
     <PackageId>Oim.Native</PackageId>
-    <Version>0.2.1</Version>
+    <Version>0.2.2</Version>
     <Authors>Xue Studios LLC</Authors>
     <Company>Xue Studios LLC</Company>
     <Description>Pure-native CPU renderer for signed, multilingual .oim.png interactive images (RGBA8 &amp; PNG, keyframe animations, hit-testing) — zero WebView. Bundles liboim for Windows x64, Linux x64, and macOS arm64.</Description>
