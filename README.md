@@ -1,6 +1,7 @@
 # OIM Native (`oim-render` & `liboim`)
 
 [![ci](https://github.com/oim-media/oim-native/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/oim-media/oim-native/actions/workflows/ci.yml)
+[![crates.io](https://img.shields.io/crates/v/oim-render)](https://crates.io/crates/oim-render)
 [![release](https://img.shields.io/github/v/release/oim-media/oim-native?label=release)](https://github.com/oim-media/oim-native/releases)
 [![binary](https://img.shields.io/badge/liboim-~5%20MB%20%C2%B7%200%20WebView-f59e0b)](https://github.com/oim-media/oim-native/releases)
 [![parity](https://img.shields.io/badge/OIM%202.0%20parity-48%2F48%20vectors%20(100%25)-10b981)](crates/oim-render/examples/parity_render.rs)
