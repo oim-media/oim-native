@@ -47,8 +47,9 @@ enum BgEvent {
         height: usize,
     },
     WorkLoaded {
+        seq: u64,
         title: String,
-        result: Result<(Vec<u8>, OimDocument), String>,
+        result: Result<(usize, OimDocument, oim_render::RenderedImage, f32), String>,
     },
 }
 
@@ -62,6 +63,8 @@ struct NativeViewerApp {
     last_hit_layer: Option<String>,
     dirty: bool,
     loading_work: Option<String>,
+    preview_tex: Option<egui::TextureHandle>,
+    load_seq: u64,
     error_banner: Option<String>,
 
     // Optional Library view (toggleable like viewer-desktop)
@@ -89,6 +92,8 @@ impl NativeViewerApp {
             last_hit_layer: None,
             dirty: false,
             loading_work: None,
+            preview_tex: None,
+            load_seq: 0,
             error_banner: None,
             show_library: false,
             library_items: Vec::new(),
@@ -299,14 +304,20 @@ impl NativeViewerApp {
     }
 
     fn open_library_item(&mut self, item: &LibraryItem, ctx: egui::Context) {
+        self.load_seq = self.load_seq.wrapping_add(1);
+        let seq = self.load_seq;
         self.loading_work = Some(item.title.clone());
+        // Progressive load: show static thumbnail immediately (0 ms) while live .oim.png hydrates in background
+        self.preview_tex = self.thumbs.get(&item.id).cloned();
         self.show_library = false;
         self.error_banner = None;
         let tx = self.tx.clone();
         let url = item.media_url.clone();
         let title = item.title.clone();
+        let preferred_lang = self.selected_lang.clone();
+        let preferred_palette = self.selected_palette.clone();
         std::thread::spawn(move || {
-            let result = (|| -> Result<(Vec<u8>, OimDocument), String> {
+            let result = (|| -> Result<(usize, OimDocument, oim_render::RenderedImage, f32), String> {
                 let mut resp = ureq::get(&url)
                     .call()
                     .map_err(|e| format!("Download failed: {e}"))?;
@@ -316,12 +327,41 @@ impl NativeViewerApp {
                     .limit(25 * 1024 * 1024)
                     .read_to_vec()
                     .map_err(|e| format!("Read failed: {e}"))?;
+                let file_len = bytes.len();
                 let doc = OimDocument::from_bytes(&bytes)
                     .or_else(|_| OimDocument::from_bytes_with_policy(&bytes, false))
                     .map_err(|e| format!("OIM decode failed: {e}"))?;
-                Ok((bytes, doc))
+                let lang = if doc
+                    .languages()
+                    .iter()
+                    .any(|l| l.eq_ignore_ascii_case(&preferred_lang))
+                {
+                    preferred_lang
+                } else {
+                    doc.languages()
+                        .first()
+                        .cloned()
+                        .unwrap_or_else(|| "es".to_string())
+                };
+                let w = doc.width().min(1280);
+                let h = ((doc.height() as f32 / doc.width().max(1) as f32) * w as f32)
+                    .round()
+                    .max(1.0) as u32;
+                let t0 = Instant::now();
+                let rendered = doc
+                    .render(&RenderOptions {
+                        language: Some(lang),
+                        palette: preferred_palette,
+                        width: Some(w),
+                        height: Some(h),
+                        letterbox: false,
+                        time_ms: None,
+                    })
+                    .map_err(|e| format!("Initial render failed: {e}"))?;
+                let render_ms = t0.elapsed().as_secs_f32() * 1000.0;
+                Ok((file_len, doc, rendered, render_ms))
             })();
-            let _ = tx.send(BgEvent::WorkLoaded { title, result });
+            let _ = tx.send(BgEvent::WorkLoaded { seq, title, result });
             ctx.request_repaint();
         });
     }
@@ -357,10 +397,31 @@ impl NativeViewerApp {
                     );
                     self.thumbs.insert(id, tex);
                 }
-                BgEvent::WorkLoaded { title, result } => {
+                BgEvent::WorkLoaded { seq, title, result } => {
+                    if seq != self.load_seq {
+                        continue;
+                    }
                     self.loading_work = None;
+                    self.preview_tex = None;
                     match result {
-                        Ok((bytes, doc)) => self.set_active_work(title, bytes.len(), doc),
+                        Ok((file_len, doc, rendered, render_ms)) => {
+                            let color_img = egui::ColorImage::from_rgba_unmultiplied(
+                                [rendered.width as usize, rendered.height as usize],
+                                &rendered.rgba,
+                            );
+                            let tex = ctx.load_texture(
+                                "oim-viewer-main",
+                                color_img,
+                                egui::TextureOptions::LINEAR,
+                            );
+                            self.set_active_work(title, file_len, doc);
+                            if let Some(work) = self.work.as_mut() {
+                                work.texture = Some(tex);
+                                work.last_render_ms = render_ms;
+                            }
+                            // Already rendered off-thread: zero CPU work on UI thread!
+                            self.dirty = false;
+                        }
                         Err(e) => self.error_banner = Some(e),
                     }
                 }
@@ -483,7 +544,8 @@ impl eframe::App for NativeViewerApp {
                 if let Some(err) = &self.error_banner {
                     ui.colored_label(egui::Color32::LIGHT_RED, err);
                 } else if let Some(title) = &self.loading_work {
-                    ui.label(format!("Downloading & verifying '{title}'..."));
+                    ui.spinner();
+                    ui.label(format!("{title} · Static preview — hydrating live OIM in background..."));
                 } else if self.show_library {
                     ui.label(format!(
                         "Public Library (library.oim.media) · {} works loaded",
@@ -524,9 +586,26 @@ impl eframe::App for NativeViewerApp {
 impl NativeViewerApp {
     fn draw_viewer_canvas(&mut self, ui: &mut egui::Ui) {
         if let Some(title) = &self.loading_work {
-            ui.centered_and_justified(|ui| {
-                ui.heading(format!("Loading '{title}'..."));
-            });
+            if let Some(preview) = &self.preview_tex {
+                let avail = ui.available_size();
+                let pad = 16.0;
+                let max_w = (avail.x - pad * 2.0).max(64.0);
+                let max_h = (avail.y - pad * 2.0).max(64.0);
+                let tex_size = preview.size_vec2();
+                let scale = (max_w / tex_size.x).min(max_h / tex_size.y);
+                let draw_size = egui::vec2(tex_size.x * scale, tex_size.y * scale);
+                ui.centered_and_justified(|ui| {
+                    ui.add(
+                        egui::Image::new(preview)
+                            .fit_to_exact_size(draw_size)
+                            .corner_radius(6.0),
+                    );
+                });
+            } else {
+                ui.centered_and_justified(|ui| {
+                    ui.heading(format!("Loading '{title}'..."));
+                });
+            }
             return;
         }
         let Some(work) = &self.work else {
@@ -604,12 +683,7 @@ impl NativeViewerApp {
             .cloned()
             .collect();
 
-        // Trigger background thumbnail loads for visible catalog items
-        for item in &filtered {
-            self.request_thumbnail(item, ctx.clone());
-        }
-
-        // Adaptive masonry columns based on window width
+        // Adaptive masonry columns based on window width (thumbnails load lazily per visible viewport)
         let avail_w = ui.available_width();
         let num_cols = ((avail_w / 240.0).floor() as usize).clamp(2, 5);
 
@@ -628,6 +702,7 @@ impl NativeViewerApp {
         }
 
         let mut clicked: Option<LibraryItem> = None;
+        let mut lazy_fetch: Vec<LibraryItem> = Vec::new();
         egui::ScrollArea::vertical().show(ui, |ui| {
             ui.columns(num_cols, |cols| {
                 for (col_idx, col_ui) in cols.iter_mut().enumerate() {
@@ -651,6 +726,9 @@ impl NativeViewerApp {
                                         egui::vec2(card_w - 12.0, card_h),
                                         egui::Sense::click(),
                                     );
+                                    if ui.is_rect_visible(rect.expand(240.0)) {
+                                        lazy_fetch.push(item.clone());
+                                    }
                                     ui.painter().rect_filled(
                                         rect,
                                         5.0,
@@ -686,6 +764,10 @@ impl NativeViewerApp {
                 });
             }
         });
+
+        for item in lazy_fetch {
+            self.request_thumbnail(&item, ctx.clone());
+        }
 
         if let Some(item) = clicked {
             self.open_library_item(&item, ctx.clone());
