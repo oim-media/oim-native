@@ -93,7 +93,8 @@ def build_wheel(version: str, platform_tag: str, lib_path: Path, out_dir: Path) 
                 rel = file_path.relative_to(py_root / "src").as_posix()
                 data = file_path.read_bytes()
                 if file_path.name == "__init__.py":
-                    text = data.decode("utf-8").replace('__version__ = "0.2.3"', f'__version__ = "{version}"')
+                    import re
+                    text = re.sub(r'__version__ = "[^"]+"', f'__version__ = "{version}"', data.decode("utf-8"))
                     data = text.encode("utf-8")
                 add_bytes(zf, rel, data)
 

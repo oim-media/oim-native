@@ -136,6 +136,7 @@ impl NativeViewerApp {
         {
             self.selected_lang = first.clone();
         }
+        let auto_play = doc.has_animations();
         self.work = Some(ActiveWork {
             title,
             file_kb: byte_len.div_ceil(1024),
@@ -143,8 +144,8 @@ impl NativeViewerApp {
             texture: None,
             last_render_ms: 0.0,
         });
-        self.playing = false;
-        self.anim_start = None;
+        self.playing = auto_play;
+        self.anim_start = if auto_play { Some(Instant::now()) } else { None };
         self.last_hit_layer = None;
         self.show_library = false;
         self.dirty = true;
