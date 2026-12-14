@@ -100,10 +100,8 @@ pub fn render_text_layer(
     text = plain_text;
 
     let font_obj = text_block.get("font");
-    let family_name = font_obj
-        .and_then(|f| f.get("family"))
-        .and_then(Value::as_str)
-        .unwrap_or("Inter");
+    let explicit_family = font_obj.and_then(|f| f.get("family")).and_then(Value::as_str);
+    let family_name = explicit_family.unwrap_or("Inter");
     let font_size = font_obj
         .and_then(|f| f.get("size"))
         .and_then(|s| resolve_scalar_f32(s, lang))
@@ -172,7 +170,7 @@ pub fn render_text_layer(
             }
         })
         .unwrap_or_else(|| {
-            let mut c = Color::WHITE;
+            let mut c = Color::BLACK;
             c.set_alpha(layer_opacity.clamp(0.0, 1.0));
             c
         });
@@ -239,7 +237,10 @@ pub fn render_text_layer(
     buffer.set_size(font_system, Some(body_w), Some(render_h as f32));
 
     let base_attrs = Attrs::new()
-        .family(Family::Name(family_name))
+        .family(match explicit_family {
+            Some(name) => Family::Name(name),
+            None => Family::Name("Arial"),
+        })
         .weight(Weight(weight_num))
         .style(if italic { Style::Italic } else { Style::Normal })
         .color(cosmic_color);

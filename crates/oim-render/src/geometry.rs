@@ -82,32 +82,73 @@ pub fn preset_svg_path(name: &str) -> Option<(&'static str, bool)> {
     }
 }
 
-/// Canonical polygon presets in `0 0 100 100` from `@oim-media/core/src/geoShapes.ts`.
-fn build_preset_polygon(name: &str, w: f32, h: f32) -> Option<Path> {
-    let pts: &[(f32, f32)] = match name {
-        "triangle" => &[(50.0, 5.0), (95.0, 90.0), (5.0, 90.0)],
-        "star" => &[
+fn preset_polygon_points(name: &str) -> Option<&'static [(f32, f32)]> {
+    match name {
+        "triangle" => Some(&[(50.0, 5.0), (95.0, 90.0), (5.0, 90.0)]),
+        "star" => Some(&[
             (50.0, 2.0), (62.0, 38.0), (100.0, 38.0), (69.0, 59.0), (80.0, 95.0),
             (50.0, 73.0), (20.0, 95.0), (31.0, 59.0), (0.0, 38.0), (38.0, 38.0),
-        ],
-        "arrow" => &[(5.0, 40.0), (60.0, 40.0), (60.0, 20.0), (95.0, 50.0), (60.0, 80.0), (60.0, 60.0), (5.0, 60.0)],
-        "diamond" => &[(50.0, 5.0), (95.0, 50.0), (50.0, 95.0), (5.0, 50.0)],
-        "hexagon" => &[(25.0, 5.0), (75.0, 5.0), (95.0, 50.0), (75.0, 95.0), (25.0, 95.0), (5.0, 50.0)],
-        "octagon" => &[(30.0, 5.0), (70.0, 5.0), (95.0, 30.0), (95.0, 70.0), (70.0, 95.0), (30.0, 95.0), (5.0, 70.0), (5.0, 30.0)],
-        "pentagon" => &[(50.0, 5.0), (94.7, 37.5), (77.6, 90.0), (22.4, 90.0), (5.3, 37.5)],
-        "cross" => &[
+        ]),
+        "arrow" => Some(&[(5.0, 40.0), (60.0, 40.0), (60.0, 20.0), (95.0, 50.0), (60.0, 80.0), (60.0, 60.0), (5.0, 60.0)]),
+        "diamond" => Some(&[(50.0, 5.0), (95.0, 50.0), (50.0, 95.0), (5.0, 50.0)]),
+        "hexagon" => Some(&[(25.0, 5.0), (75.0, 5.0), (95.0, 50.0), (75.0, 95.0), (25.0, 95.0), (5.0, 50.0)]),
+        "octagon" => Some(&[(30.0, 5.0), (70.0, 5.0), (95.0, 30.0), (95.0, 70.0), (70.0, 95.0), (30.0, 95.0), (5.0, 70.0), (5.0, 30.0)]),
+        "pentagon" => Some(&[(50.0, 5.0), (94.7, 37.5), (77.6, 90.0), (22.4, 90.0), (5.3, 37.5)]),
+        "cross" => Some(&[
             (35.0, 5.0), (65.0, 5.0), (65.0, 35.0), (95.0, 35.0), (95.0, 65.0), (65.0, 65.0),
             (65.0, 95.0), (35.0, 95.0), (35.0, 65.0), (5.0, 65.0), (5.0, 35.0), (35.0, 35.0),
-        ],
-        "bolt" => &[(62.0, 5.0), (18.0, 58.0), (46.0, 58.0), (34.0, 95.0), (82.0, 40.0), (55.0, 40.0), (72.0, 5.0)],
-        "burst" => &[
+        ]),
+        "bolt" => Some(&[(62.0, 5.0), (18.0, 58.0), (46.0, 58.0), (34.0, 95.0), (82.0, 40.0), (55.0, 40.0), (72.0, 5.0)]),
+        "burst" => Some(&[
             (95.0, 50.0), (82.8, 58.8), (89.0, 72.5), (74.0, 74.0), (72.5, 89.0), (58.8, 82.8),
             (50.0, 95.0), (41.2, 82.8), (27.5, 89.0), (26.0, 74.0), (11.0, 72.5), (17.2, 58.8),
             (5.0, 50.0), (17.2, 41.2), (11.0, 27.5), (26.0, 26.0), (27.5, 11.0), (41.2, 17.2),
             (50.0, 5.0), (58.8, 17.2), (72.5, 11.0), (74.0, 26.0), (89.0, 27.5), (82.8, 41.2),
-        ],
-        _ => return None,
-    };
+        ]),
+        _ => None,
+    }
+}
+
+/// Canonical `maskOutlinePath` / `filterClipPath` from `@oim-media/core/src/mask-outline.ts`:
+/// maps `GEO_SHAPES` from `CATALOGUE_CONTENT = [5, 5, 90, 90]` into `[0..w, 0..h]`.
+fn build_mask_outline_path(geom: &Value, corners: Option<&Value>, w: f32, h: f32) -> Option<Path> {
+    if geom.get("kind").and_then(Value::as_str) == Some("preset") {
+        let name = geom.get("name").and_then(Value::as_str).unwrap_or("rect");
+        if let Some(pts) = preset_polygon_points(name) {
+            let mut pb = PathBuilder::new();
+            for (i, &(px, py)) in pts.iter().enumerate() {
+                let x = (px - 5.0) / 90.0 * w;
+                let y = (py - 5.0) / 90.0 * h;
+                if i == 0 {
+                    pb.move_to(x, y);
+                } else {
+                    pb.line_to(x, y);
+                }
+            }
+            pb.close();
+            return pb.finish();
+        }
+        if name == "arch" {
+            // GEO_SHAPES.arch: M 5,95 L 5,50 C 5,25.15 25.15,5 50,5 C 74.85,5 95,25.15 95,50 L 95,95 Z
+            // mapped from [5, 5, 90, 90] to [0..w, 0..h]
+            let mx = |u: f32| (u - 5.0) / 90.0 * w;
+            let my = |v: f32| (v - 5.0) / 90.0 * h;
+            let mut pb = PathBuilder::new();
+            pb.move_to(mx(5.0), my(95.0));
+            pb.line_to(mx(5.0), my(50.0));
+            pb.cubic_to(mx(5.0), my(25.15), mx(25.15), my(5.0), mx(50.0), my(5.0));
+            pb.cubic_to(mx(74.85), my(5.0), mx(95.0), my(25.15), mx(95.0), my(50.0));
+            pb.line_to(mx(95.0), my(95.0));
+            pb.close();
+            return pb.finish();
+        }
+    }
+    build_shape_path(geom, corners, w, h)
+}
+
+/// Canonical polygon presets in `0 0 100 100` from `@oim-media/core/src/geoShapes.ts`.
+fn build_preset_polygon(name: &str, w: f32, h: f32) -> Option<Path> {
+    let pts = preset_polygon_points(name)?;
     // Normalize polygon points to fill 0..w, 0..h (matching canonical `presetPath` in @oim-media/core)
     let mut min_x = f32::INFINITY;
     let mut max_x = f32::NEG_INFINITY;
@@ -473,15 +514,23 @@ pub fn apply_mask_layer(
         .and_then(Value::as_str)
         .unwrap_or("window");
 
-    let Some(mut hole_mask) = build_geometry_mask(
-        geom,
-        layer.get("corners"),
-        w,
-        h,
-        pixmap.width(),
-        pixmap.height(),
-        layer_tf,
-    ) else {
+    let Some(mut hole_mask) = (if let Some(mpath) = build_mask_outline_path(geom, layer.get("corners"), w, h) {
+        let mut mask = Mask::new(pixmap.width(), pixmap.height());
+        if let Some(m) = mask.as_mut() {
+            m.fill_path(&mpath, FillRule::Winding, true, layer_tf);
+        }
+        mask
+    } else {
+        build_geometry_mask(
+            geom,
+            layer.get("corners"),
+            w,
+            h,
+            pixmap.width(),
+            pixmap.height(),
+            layer_tf,
+        )
+    }) else {
         return;
     };
 
@@ -534,7 +583,7 @@ pub fn apply_mask_layer(
     }
 
     // Draw stroke around the window outline (unclipped)
-    if let Some(path) = build_shape_path(geom, layer.get("corners"), w, h) {
+    if let Some(path) = build_mask_outline_path(geom, layer.get("corners"), w, h) {
         if let Some(strokes) = layer.get("strokes").and_then(Value::as_array) {
             for st in strokes {
                 let width = st.get("width").and_then(Value::as_f64).unwrap_or(0.0) as f32;
@@ -584,7 +633,15 @@ pub fn paint_shape(
                 apply_image_filters(&mut bg, fx, scale);
                 let mut mask = Mask::new(pixmap.width(), pixmap.height());
                 if let Some(m) = mask.as_mut() {
-                    m.fill_path(path, FillRule::Winding, true, transform);
+                    let clip_path = layer
+                        .get("geometry")
+                        .and_then(|g| build_mask_outline_path(g, layer.get("corners"), w, h));
+                    m.fill_path(
+                        clip_path.as_ref().unwrap_or(path),
+                        FillRule::Winding,
+                        true,
+                        transform,
+                    );
                 }
                 pixmap.draw_pixmap(
                     0,
