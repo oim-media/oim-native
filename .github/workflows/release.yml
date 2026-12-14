@@ -19,7 +19,7 @@ on:
         type: boolean
         default: true
       nuget:
-        description: 'Publish Oim.Native to NuGet.org (requires NUGET_API_KEY secret)'
+        description: 'Publish Oim.Native to NuGet.org (uses OIDC Trusted Publishing)'
         type: boolean
         default: false
 
@@ -94,6 +94,7 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
     steps:
       - uses: actions/checkout@v4
         with:
@@ -128,12 +129,16 @@ jobs:
           gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
             || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "OIM Native $TAG" --generate-notes
           gh release upload "$TAG" nupkg/*.nupkg -R "$GITHUB_REPOSITORY" --clobber
+      - name: NuGet Trusted Publishing Login
+        if: inputs.nuget
+        uses: NuGet/login@v1
+        id: nuget-login
+        with:
+          user: oim
       - name: Push Oim.Native to NuGet.org
         if: inputs.nuget
-        env:
-          NUGET_API_KEY: ${{ secrets.NUGET_API_KEY }}
         run: |
-          dotnet nuget push nupkg/*.nupkg --api-key "$NUGET_API_KEY" --source https://api.nuget.org/v3/index.json --skip-duplicate
+          dotnet nuget push nupkg/*.nupkg --api-key "${{ steps.nuget-login.outputs.NUGET_API_KEY }}" --source https://api.nuget.org/v3/index.json --skip-duplicate
 
   publish-crates:
     if: inputs.crates
