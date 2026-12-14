@@ -141,7 +141,7 @@ jobs:
       - name: Push Oim.Native to NuGet.org
         if: inputs.nuget
         run: |
-          dotnet nuget push nupkg/*.nupkg --api-key "${{ steps.nuget-login.outputs.NUGET_API_KEY }}" --source https://api.nuget.org/v3/index.json --skip-duplicate
+          dotnet nuget push nupkg/*.nupkg --api-key "${{ steps.nuget-login.outputs.NUGET_API_KEY }}" --source https://api.nuget.org/v3/index.json
 
   publish-crates:
     if: inputs.crates
