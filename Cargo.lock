@@ -538,7 +538,7 @@ dependencies = [
 
 [[package]]
 name = "oim-ffi"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "oim-render",
 ]
@@ -559,7 +559,7 @@ dependencies = [
 
 [[package]]
 name = "oim-render"
-version = "0.2.4"
+version = "0.2.5"
 dependencies = [
  "base64",
  "cosmic-text",
