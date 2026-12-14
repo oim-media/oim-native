@@ -25,13 +25,12 @@ use crate::geometry::{
     apply_mask_layer, build_shape_path, paint_shape, paint_shape_masked, render_svg_paths,
 };
 use crate::paint::{
-    build_paint, decode_data_uri_pixmap, decode_png_pixmap, draw_fitted_pixmap,
+    build_paint, decode_data_uri_pixmap_cached, decode_png_pixmap, draw_fitted_pixmap,
     pixmap_to_straight_rgba, resolve_resource,
 };
 use crate::text::{build_font_system, render_text_layer};
 use cosmic_text::{FontSystem, SwashCache};
 use serde_json::Value;
-use std::collections::HashMap;
 use std::fmt;
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
@@ -123,7 +122,6 @@ pub struct OimDocument {
     swash_cache: Mutex<SwashCache>,
     svg_fontdb: OnceLock<Arc<resvg::usvg::fontdb::Database>>,
     artistic_cache: ArtisticCache,
-    image_cache: Mutex<HashMap<String, Arc<Pixmap>>>,
 }
 
 impl OimDocument {
@@ -162,8 +160,7 @@ impl OimDocument {
             font_system: OnceLock::new(),
             swash_cache: Mutex::new(SwashCache::new()),
             svg_fontdb: OnceLock::new(),
-            artistic_cache: Mutex::new(HashMap::new()),
-            image_cache: Mutex::new(HashMap::new()),
+            artistic_cache: ArtisticCache::default(),
         })
     }
 
@@ -276,7 +273,7 @@ impl OimDocument {
                                 draw_fitted_pixmap(&mut pixmap, base, cw, ch, fit, root_tf, op);
                             }
                         } else if uri.starts_with("data:image/")
-                            && let Some(pm) = decode_data_uri_pixmap(uri)
+                            && let Some(pm) = decode_data_uri_pixmap_cached(uri)
                         {
                             draw_fitted_pixmap(&mut pixmap, &pm, cw, ch, fit, root_tf, op);
                         }
@@ -539,7 +536,7 @@ impl OimDocument {
                         }
                     } else if let Some(uri) = src_str
                         && uri.starts_with("data:image/")
-                        && let Some(cached) = self.cached_data_uri(uri)
+                        && let Some(cached) = decode_data_uri_pixmap_cached(uri)
                     {
                         if let Some(filters) = img.get("filters") {
                             let mut pm = (*cached).clone();
@@ -629,24 +626,6 @@ impl OimDocument {
             }
             _ => {}
         }
-    }
-
-    fn cached_data_uri(&self, uri: &str) -> Option<Arc<Pixmap>> {
-        if let Some(pm) = self
-            .image_cache
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(uri)
-            .cloned()
-        {
-            return Some(pm);
-        }
-        let pm = Arc::new(decode_data_uri_pixmap(uri)?);
-        let mut cache = self.image_cache.lock().unwrap_or_else(|e| e.into_inner());
-        if cache.len() < 64 {
-            cache.insert(uri.to_string(), Arc::clone(&pm));
-        }
-        Some(pm)
     }
 }
 

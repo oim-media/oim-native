@@ -5,7 +5,8 @@ use crate::color::{ColorContext, parse_css_color};
 use crate::effects::{apply_image_filters, gaussian_blur};
 use crate::generative::{paint_generative_fill, paint_pattern_fill};
 use crate::paint::{
-    build_paint, decode_data_uri_pixmap, draw_fitted_pixmap_ex, parse_blend_mode, resolve_resource,
+    build_paint, decode_data_uri_pixmap_cached, draw_fitted_pixmap_ex, parse_blend_mode,
+    resolve_resource,
 };
 use serde_json::Value;
 use std::f32::consts::PI;
@@ -400,7 +401,7 @@ pub fn paint_shape_masked(
             if fill.get("kind").and_then(Value::as_str) == Some("image") {
                 if let Some(uri) = fill.get("src").and_then(Value::as_str)
                     && uri.starts_with("data:image/")
-                    && let Some(pm) = decode_data_uri_pixmap(uri)
+                    && let Some(pm) = decode_data_uri_pixmap_cached(uri)
                 {
                     let fit = fill.get("fit").and_then(Value::as_str).unwrap_or("cover");
                     let flip_x = fill.get("flipX").and_then(Value::as_bool).unwrap_or(false);
@@ -713,7 +714,7 @@ pub fn paint_shape(
             if fill.get("kind").and_then(Value::as_str) == Some("image") {
                 if let Some(uri) = fill.get("src").and_then(Value::as_str)
                     && uri.starts_with("data:image/")
-                    && let Some(pm) = decode_data_uri_pixmap(uri)
+                    && let Some(pm) = decode_data_uri_pixmap_cached(uri)
                 {
                     let fit = fill.get("fit").and_then(Value::as_str).unwrap_or("cover");
                     let flip_x = fill.get("flipX").and_then(Value::as_bool).unwrap_or(false);

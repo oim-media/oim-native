@@ -4,7 +4,11 @@
 use crate::color::ColorContext;
 use base64::Engine as _;
 use serde_json::Value;
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
 use std::io::Cursor;
+use std::sync::{Arc, Mutex, OnceLock};
 use tiny_skia::{
     BlendMode, Color, FilterQuality, GradientStop, LinearGradient, Paint, Pattern, Pixmap,
     PixmapPaint, Point, RadialGradient, SpreadMode, Transform,
@@ -125,6 +129,45 @@ pub fn decode_data_uri_pixmap(uri: &str) -> Option<Pixmap> {
         .decode(b64.trim())
         .ok()?;
     decode_any_image_pixmap(&bytes)
+}
+
+fn fast_uri_key(uri: &str) -> (usize, u64) {
+    let bytes = uri.as_bytes();
+    let len = bytes.len();
+    let mut h = DefaultHasher::new();
+    len.hash(&mut h);
+    if len <= 1024 {
+        bytes.hash(&mut h);
+    } else {
+        bytes[..256].hash(&mut h);
+        bytes[len - 256..].hash(&mut h);
+        let step = len / 16;
+        for i in 1..16 {
+            let start = i * step;
+            bytes[start..(start + 32).min(len)].hash(&mut h);
+        }
+    }
+    (len, h.finish())
+}
+
+type DataUriCache = Mutex<HashMap<(usize, u64), Arc<Pixmap>>>;
+
+/// Cached variant of [`decode_data_uri_pixmap`] so repeated animation frames avoid
+/// re-decoding large base64 background or overlay images every frame.
+pub fn decode_data_uri_pixmap_cached(uri: &str) -> Option<Arc<Pixmap>> {
+    static CACHE: OnceLock<DataUriCache> = OnceLock::new();
+    let cache = CACHE.get_or_init(|| Mutex::new(HashMap::new()));
+    let key = fast_uri_key(uri);
+    if let Some(hit) = cache.lock().unwrap_or_else(|e| e.into_inner()).get(&key).cloned() {
+        return Some(hit);
+    }
+    let pm = Arc::new(decode_data_uri_pixmap(uri)?);
+    let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 32 {
+        guard.clear();
+    }
+    guard.insert(key, Arc::clone(&pm));
+    Some(pm)
 }
 
 /// Decode PNG, JPEG, or WebP bytes into a premultiplied `tiny_skia::Pixmap`.
