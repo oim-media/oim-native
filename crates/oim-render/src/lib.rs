@@ -28,13 +28,16 @@ use crate::paint::{
     build_paint, decode_data_uri_pixmap_cached, decode_png_pixmap, draw_fitted_pixmap,
     pixmap_to_straight_rgba, resolve_resource,
 };
-use crate::text::{build_font_system, render_text_layer};
+use crate::text::{TextLayerCache, build_font_system, render_text_layer};
 use cosmic_text::{FontSystem, SwashCache};
 use serde_json::Value;
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
 use std::fmt;
+use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
-use tiny_skia::{FillRule, PathBuilder, Pixmap, Rect, Transform};
+use tiny_skia::{FillRule, PathBuilder, Pixmap, PixmapPaint, Rect, Transform};
 
 pub use oim::{DEFAULT_LANGUAGE, OimError, ReeditPermission, SecurityStatus};
 
@@ -110,6 +113,9 @@ impl RenderedImage {
     }
 }
 
+type CanvasBgCache = Mutex<HashMap<(u32, u32, bool, String), Arc<Pixmap>>>;
+type ScaledImageCache = Mutex<HashMap<(u64, u32, u32), Arc<Pixmap>>>;
+
 /// A parsed, verified `.oim.png` document ready for fast multilingual rendering.
 pub struct OimDocument {
     metadata: Value,
@@ -122,6 +128,9 @@ pub struct OimDocument {
     swash_cache: Mutex<SwashCache>,
     svg_fontdb: OnceLock<Arc<resvg::usvg::fontdb::Database>>,
     artistic_cache: ArtisticCache,
+    text_cache: TextLayerCache,
+    canvas_bg_cache: CanvasBgCache,
+    scaled_image_cache: ScaledImageCache,
 }
 
 impl OimDocument {
@@ -161,6 +170,9 @@ impl OimDocument {
             swash_cache: Mutex::new(SwashCache::new()),
             svg_fontdb: OnceLock::new(),
             artistic_cache: ArtisticCache::default(),
+            text_cache: TextLayerCache::default(),
+            canvas_bg_cache: CanvasBgCache::default(),
+            scaled_image_cache: ScaledImageCache::default(),
         })
     }
 
@@ -249,38 +261,62 @@ impl OimDocument {
 
         // Paint canvas background fills (CSS stack order: last fill at bottom, fills[0] on top)
         // unless an `oim:base` layer carries the baked canvas.
+        // Cached at (out_w, out_h, letterbox, palette) so animation frames memcpy in <1 ms.
+        let palette_key = options.palette.as_deref().unwrap_or("").to_string();
         if !has_base
             && let Some(canvas) = self.metadata.get("canvas")
             && let Some(fills) = canvas.get("fills").and_then(Value::as_array)
-            && let Some(rect) = Rect::from_xywh(
-                0.0,
-                0.0,
-                self.canvas_width as f32,
-                self.canvas_height as f32,
-            )
+            && !fills.is_empty()
         {
-            let path = PathBuilder::from_rect(rect);
-            let cw = self.canvas_width as f32;
-            let ch = self.canvas_height as f32;
-            for raw_fill in fills.iter().rev() {
-                let fill = resolve_resource(raw_fill, resources);
-                if fill.get("kind").and_then(Value::as_str) == Some("image") {
-                    if let Some(uri) = fill.get("src").and_then(Value::as_str) {
-                        let fit = fill.get("fit").and_then(Value::as_str).unwrap_or("cover");
-                        let op = fill.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
-                        if uri == "oim:base" {
-                            if let Some(base) = self.base_pixmap.as_ref() {
-                                draw_fitted_pixmap(&mut pixmap, base, cw, ch, fit, root_tf, op);
+            let bg_key = (out_w, out_h, options.letterbox, palette_key.clone());
+            let cached_bg = self
+                .canvas_bg_cache
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&bg_key)
+                .cloned();
+            if let Some(bg) = cached_bg {
+                pixmap.data_mut().copy_from_slice(bg.data());
+            } else if let Some(mut bg_pm) = Pixmap::new(out_w, out_h)
+                && let Some(rect) = Rect::from_xywh(
+                    0.0,
+                    0.0,
+                    self.canvas_width as f32,
+                    self.canvas_height as f32,
+                )
+            {
+                let path = PathBuilder::from_rect(rect);
+                let cw = self.canvas_width as f32;
+                let ch = self.canvas_height as f32;
+                for raw_fill in fills.iter().rev() {
+                    let fill = resolve_resource(raw_fill, resources);
+                    if fill.get("kind").and_then(Value::as_str) == Some("image") {
+                        if let Some(uri) = fill.get("src").and_then(Value::as_str) {
+                            let fit = fill.get("fit").and_then(Value::as_str).unwrap_or("cover");
+                            let op = fill.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                            if uri == "oim:base" {
+                                if let Some(base) = self.base_pixmap.as_ref() {
+                                    draw_fitted_pixmap(&mut bg_pm, base, cw, ch, fit, root_tf, op);
+                                }
+                            } else if uri.starts_with("data:image/")
+                                && let Some(pm) = decode_data_uri_pixmap_cached(uri)
+                            {
+                                draw_fitted_pixmap(&mut bg_pm, &pm, cw, ch, fit, root_tf, op);
                             }
-                        } else if uri.starts_with("data:image/")
-                            && let Some(pm) = decode_data_uri_pixmap_cached(uri)
-                        {
-                            draw_fitted_pixmap(&mut pixmap, &pm, cw, ch, fit, root_tf, op);
                         }
+                    } else if let Some(paint) = build_paint(fill, &colors, cw, ch, 1.0) {
+                        bg_pm.fill_path(&path, &paint, FillRule::Winding, root_tf, None);
                     }
-                } else if let Some(paint) = build_paint(fill, &colors, cw, ch, 1.0) {
-                    pixmap.fill_path(&path, &paint, FillRule::Winding, root_tf, None);
                 }
+                pixmap.data_mut().copy_from_slice(bg_pm.data());
+                let mut guard = self
+                    .canvas_bg_cache
+                    .lock()
+                    .unwrap_or_else(|e| e.into_inner());
+                if guard.len() >= 8 {
+                    guard.clear();
+                }
+                guard.insert(bg_key, Arc::new(bg_pm));
             }
         }
 
@@ -301,6 +337,7 @@ impl OimDocument {
                 &mut swash_cache,
                 layer,
                 &active_lang,
+                &palette_key,
                 &colors,
                 root_tf,
                 1.0,
@@ -328,6 +365,7 @@ impl OimDocument {
         swash_cache: &mut SwashCache,
         layer: &Value,
         lang: &str,
+        palette_key: &str,
         colors: &ColorContext,
         parent_tf: Transform,
         parent_opacity: f32,
@@ -413,6 +451,7 @@ impl OimDocument {
                 layer,
                 layer_type,
                 lang,
+                palette_key,
                 colors,
                 parent_tf,
                 tf,
@@ -444,6 +483,7 @@ impl OimDocument {
             layer,
             layer_type,
             lang,
+            palette_key,
             colors,
             parent_tf,
             tf,
@@ -466,6 +506,7 @@ impl OimDocument {
         layer: &Value,
         layer_type: &str,
         lang: &str,
+        palette_key: &str,
         colors: &ColorContext,
         parent_tf: Transform,
         tf: Transform,
@@ -512,6 +553,7 @@ impl OimDocument {
                             swash_cache,
                             child,
                             lang,
+                            palette_key,
                             colors,
                             group_tf,
                             opacity,
@@ -542,6 +584,57 @@ impl OimDocument {
                             let mut pm = (*cached).clone();
                             apply_image_filters(&mut pm, filters, 1.0);
                             draw_fitted_pixmap(pixmap, &pm, w, h, fit, tf, opacity);
+                        } else if tf.kx.abs() < 1e-4 && tf.ky.abs() < 1e-4 && tf.sx > 0.0 && tf.sy > 0.0 {
+                            let dst_w = (w * tf.sx).round().clamp(1.0, 4096.0) as u32;
+                            let dst_h = (h * tf.sy).round().clamp(1.0, 4096.0) as u32;
+                            let mut hasher = DefaultHasher::new();
+                            layer.get("id").and_then(Value::as_str).unwrap_or("").hash(&mut hasher);
+                            fit.hash(&mut hasher);
+                            let skey = (hasher.finish(), dst_w, dst_h);
+                            let prescaled = if let Some(hit) = self
+                                .scaled_image_cache
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .get(&skey)
+                                .cloned()
+                            {
+                                hit
+                            } else if let Some(mut spm) = Pixmap::new(dst_w, dst_h) {
+                                draw_fitted_pixmap(
+                                    &mut spm,
+                                    &cached,
+                                    w,
+                                    h,
+                                    fit,
+                                    Transform::from_scale(dst_w as f32 / w, dst_h as f32 / h),
+                                    1.0,
+                                );
+                                let arc = Arc::new(spm);
+                                let mut guard = self
+                                    .scaled_image_cache
+                                    .lock()
+                                    .unwrap_or_else(|e| e.into_inner());
+                                if guard.len() >= 16 {
+                                    guard.clear();
+                                }
+                                guard.insert(skey, Arc::clone(&arc));
+                                arc
+                            } else {
+                                draw_fitted_pixmap(pixmap, &cached, w, h, fit, tf, opacity);
+                                return;
+                            };
+                            let paint = PixmapPaint {
+                                opacity: opacity.clamp(0.0, 1.0),
+                                ..PixmapPaint::default()
+                            };
+                            pixmap.draw_pixmap(
+                                tf.tx.round() as i32,
+                                tf.ty.round() as i32,
+                                prescaled.as_ref().as_ref(),
+                                &paint,
+                                Transform::identity(),
+                                None,
+                            );
                         } else {
                             draw_fitted_pixmap(pixmap, &cached, w, h, fit, tf, opacity);
                         }
@@ -614,8 +707,10 @@ impl OimDocument {
                         pixmap,
                         font_system,
                         swash_cache,
+                        &self.text_cache,
                         layer,
                         lang,
+                        palette_key,
                         colors,
                         w,
                         h,

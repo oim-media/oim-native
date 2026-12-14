@@ -11,7 +11,21 @@ use cosmic_text::{
     SwashCache, Weight, Wrap,
 };
 use serde_json::Value;
-use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Transform};
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
+use tiny_skia::{
+    Color, FillRule, FilterQuality, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Transform,
+};
+
+pub struct CachedTextLayer {
+    pub pixmap: Pixmap,
+    pub pad: f32,
+    pub scale: f32,
+}
+
+pub type TextLayerCache = Mutex<HashMap<(u64, u32, u32), Arc<CachedTextLayer>>>;
 
 /// Build a `FontSystem` populated with all embedded fonts from the OIM document (WOFF/TTF/OTF)
 /// plus system fonts as fallback.
@@ -30,20 +44,55 @@ pub fn build_font_system(meta: &Value) -> FontSystem {
     fs
 }
 
-/// Render a `text` layer onto `pixmap` using `cosmic-text`.
+/// Render a `text` layer onto `pixmap` using `cosmic-text` (with per-layer pixmap + shadow cache).
 #[allow(clippy::too_many_arguments)]
 pub fn render_text_layer(
     pixmap: &mut Pixmap,
     font_system: &mut FontSystem,
     swash_cache: &mut SwashCache,
+    text_cache: &TextLayerCache,
     layer: &Value,
     lang: &str,
+    palette_key: &str,
     colors: &ColorContext,
     box_w: f32,
     box_h: f32,
     transform: Transform,
     layer_opacity: f32,
 ) {
+    let scale = (transform.sx.hypot(transform.ky)).max(0.01);
+    let scale_q = (scale * 100.0).round() as u32;
+    let mut hasher = DefaultHasher::new();
+    layer.get("id").and_then(Value::as_str).unwrap_or("").hash(&mut hasher);
+    lang.hash(&mut hasher);
+    palette_key.hash(&mut hasher);
+    scale_q.hash(&mut hasher);
+    let cache_key = (
+        hasher.finish(),
+        (box_w * 10.0).round() as u32,
+        (box_h * 10.0).round() as u32,
+    );
+    if let Some(cached) = text_cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&cache_key)
+        .cloned()
+    {
+        let inv_scale = 1.0 / cached.scale;
+        let tf = transform
+            .pre_translate(-cached.pad * inv_scale, -cached.pad * inv_scale)
+            .pre_scale(inv_scale, inv_scale);
+        let paint = PixmapPaint {
+            opacity: layer_opacity.clamp(0.0, 1.0),
+            quality: FilterQuality::Bilinear,
+            ..PixmapPaint::default()
+        };
+        pixmap.draw_pixmap(0, 0, cached.pixmap.as_ref(), &paint, tf, None);
+        return;
+    }
+
+    // Build layer at opacity 1.0 into a cached padded pixmap, then composite with `layer_opacity`.
+    let build_opacity = 1.0_f32;
     let Some(text_block) = layer.get("text") else {
         return;
     };
@@ -164,22 +213,21 @@ pub fn render_text_layer(
         .and_then(|f| {
             if f.get("kind").and_then(Value::as_str) == Some("color") {
                 let op = f.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
-                colors.resolve_color(f.get("value")?, op * layer_opacity)
+                colors.resolve_color(f.get("value")?, op * build_opacity)
             } else {
                 None
             }
         })
         .unwrap_or_else(|| {
             let mut c = Color::BLACK;
-            c.set_alpha(layer_opacity.clamp(0.0, 1.0));
+            c.set_alpha(build_opacity);
             c
         });
 
     let rgba8 = fill_color.to_color_u8();
     let cosmic_color = CosmicColor::rgba(rgba8.red(), rgba8.green(), rgba8.blue(), rgba8.alpha());
 
-    // Render at scaled font metrics if uniform scale is present, or draw into a local pixmap & composite
-    let scale = (transform.sx.hypot(transform.ky)).max(0.01);
+    // Render at scaled font metrics into a local pixmap & composite
     let render_w = (layout_w * scale).ceil().max(1.0) as u32;
     let render_h = ((box_h.max(line_height * 4.0)) * scale).ceil().max(1.0) as u32;
 
@@ -206,7 +254,7 @@ pub fn render_text_layer(
             .unwrap_or(family_name);
         let dc_col = dc
             .get("color")
-            .and_then(|c| colors.resolve_color(c, layer_opacity))
+            .and_then(|c| colors.resolve_color(c, build_opacity))
             .unwrap_or(fill_color);
         let du = dc_col.to_color_u8();
         let dc_cosmic = CosmicColor::rgba(du.red(), du.green(), du.blue(), du.alpha());
@@ -274,7 +322,7 @@ pub fn render_text_layer(
                 if let Some(mk) = mark_key
                     && let Some(mobj) = marks_map.and_then(|m| m.get(mk))
                     && let Some(cval) = mobj.get("color")
-                    && let Some(col) = colors.resolve_color(cval, layer_opacity)
+                    && let Some(col) = colors.resolve_color(cval, build_opacity)
                 {
                     let u = col.to_color_u8();
                     a = a.color(CosmicColor::rgba(u.red(), u.green(), u.blue(), u.alpha()));
@@ -334,7 +382,7 @@ pub fn render_text_layer(
             }
             let Some(hl_col) = hl
                 .get("color")
-                .and_then(|c| colors.resolve_color(c, layer_opacity))
+                .and_then(|c| colors.resolve_color(c, build_opacity))
             else {
                 continue;
             };
@@ -392,7 +440,7 @@ pub fn render_text_layer(
     if let Some(hl) = text_block.get("highlight")
         && hl.get("enabled").and_then(Value::as_bool).unwrap_or(true)
         && let Some(cval) = hl.get("color")
-        && let Some(hl_col) = colors.resolve_color(cval, layer_opacity)
+        && let Some(hl_col) = colors.resolve_color(cval, build_opacity)
     {
         let mut hp = tiny_skia::Paint::default();
         hp.set_color(hl_col);
@@ -476,7 +524,7 @@ pub fn render_text_layer(
         } else {
             (box_h * scale).max(font_size * scale)
         };
-        if let Some(paint) = build_paint(gfill, colors, render_w as f32, grad_h, layer_opacity)
+        if let Some(paint) = build_paint(gfill, colors, render_w as f32, grad_h, build_opacity)
             && let Some(mut grad_pm) = Pixmap::new(render_w, render_h)
             && let Some(rect) = Rect::from_xywh(0.0, 0.0, render_w as f32, grad_h)
         {
@@ -508,9 +556,36 @@ pub fn render_text_layer(
         }
     }
 
+    // Composite shadows + strokes + extrusion + local glyphs into one cached padded pixmap
+    let mut max_pad: f32 = 0.0;
+    if let Some(effects) = layer.get("effects").and_then(Value::as_array) {
+        for fx in effects {
+            if fx.get("kind").and_then(Value::as_str) == Some("shadow")
+                && !fx.get("inner").and_then(Value::as_bool).unwrap_or(false)
+            {
+                let sx = fx.get("x").and_then(Value::as_f64).unwrap_or(0.0).abs() as f32;
+                let sy = fx.get("y").and_then(Value::as_f64).unwrap_or(0.0).abs() as f32;
+                let blur = fx.get("blur").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                max_pad = max_pad.max(((blur * 1.5 + sx.max(sy)) * scale).ceil().clamp(0.0, 96.0));
+            }
+        }
+    }
+    if let Some(strokes) = layer.get("strokes").and_then(Value::as_array) {
+        for st in strokes {
+            let w = st.get("width").and_then(|w| resolve_scalar_f32(w, lang)).unwrap_or(0.0);
+            max_pad = max_pad.max((w * scale).ceil().clamp(0.0, 32.0));
+        }
+    }
+    let pad_u = max_pad.ceil() as u32;
+    let cw = render_w + pad_u * 2;
+    let ch = render_h + pad_u * 2;
+    let Some(mut composed) = Pixmap::new(cw, ch) else {
+        return;
+    };
+    let origin_tf = Transform::from_translate(pad_u as f32, pad_u as f32);
+
     // Text drop shadows (`layer.effects` with `kind == "shadow"`)
     if let Some(effects) = layer.get("effects").and_then(Value::as_array) {
-        let inv_scale = 1.0 / scale;
         for fx in effects {
             if fx.get("kind").and_then(Value::as_str) == Some("shadow")
                 && !fx.get("inner").and_then(Value::as_bool).unwrap_or(false)
@@ -521,7 +596,7 @@ pub fn render_text_layer(
                 let op = fx.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
                 let col = fx
                     .get("color")
-                    .and_then(|c| colors.resolve_color(c, op * layer_opacity))
+                    .and_then(|c| colors.resolve_color(c, op * build_opacity))
                     .unwrap_or(Color::BLACK);
                 let u = col.to_color_u8();
                 let pad = ((blur * 1.5) * scale).ceil().clamp(0.0, 64.0) as u32;
@@ -548,10 +623,8 @@ pub fn render_text_layer(
                     if blur > 0.1 {
                         gaussian_blur(&mut shadow_pm, (blur * 0.5) * scale);
                     }
-                    let stf = transform
-                        .pre_translate(sx - pad as f32 * inv_scale, sy - pad as f32 * inv_scale)
-                        .pre_scale(inv_scale, inv_scale);
-                    pixmap.draw_pixmap(0, 0, shadow_pm.as_ref(), &PixmapPaint::default(), stf, None);
+                    let stf = origin_tf.pre_translate(sx * scale - pad as f32, sy * scale - pad as f32);
+                    composed.draw_pixmap(0, 0, shadow_pm.as_ref(), &PixmapPaint::default(), stf, None);
                 }
             }
         }
@@ -559,7 +632,6 @@ pub fn render_text_layer(
 
     // Text outline strokes (`layer.strokes`) via circular dilation of glyph alpha
     if let Some(strokes) = layer.get("strokes").and_then(Value::as_array) {
-        let inv_scale = 1.0 / scale;
         for st in strokes {
             let width = st
                 .get("width")
@@ -571,7 +643,7 @@ pub fn render_text_layer(
             let Some(col) = st
                 .get("paint")
                 .and_then(|p| p.get("value"))
-                .and_then(|v| colors.resolve_color(v, layer_opacity))
+                .and_then(|v| colors.resolve_color(v, build_opacity))
             else {
                 continue;
             };
@@ -612,76 +684,37 @@ pub fn render_text_layer(
                         }
                     }
                 }
-                let stf = transform
-                    .pre_translate(-(pad as f32) * inv_scale, -(pad as f32) * inv_scale)
-                    .pre_scale(inv_scale, inv_scale);
-                pixmap.draw_pixmap(0, 0, stroke_pm.as_ref(), &PixmapPaint::default(), stf, None);
+                let stf = origin_tf.pre_translate(-(pad as f32), -(pad as f32));
+                composed.draw_pixmap(0, 0, stroke_pm.as_ref(), &PixmapPaint::default(), stf, None);
             }
         }
     }
 
-    // Artistic 3D extrusion (`text.artistic.extrusion`): stamp offset copies behind the text
-    if let Some(ext) = text_block
-        .get("artistic")
-        .and_then(|a| a.get("extrusion"))
-    {
-        let depth = ext.get("depth").and_then(Value::as_f64).unwrap_or(0.0).clamp(0.0, 64.0) as i32;
-        if depth > 0 {
-            let angle_deg = ext.get("angle").and_then(Value::as_f64).unwrap_or(45.0) as f32;
-            let rad = angle_deg.to_radians();
-            let dx = rad.cos();
-            let dy = rad.sin();
-            let ext_col = ext
-                .get("color")
-                .and_then(|c| colors.resolve_color(c, layer_opacity))
-                .unwrap_or(Color::BLACK);
-            let u = ext_col.to_color_u8();
-            let shading = ext.get("shading").and_then(Value::as_bool).unwrap_or(false);
+    composed.draw_pixmap(0, 0, local.as_ref(), &PixmapPaint::default(), origin_tf, None);
 
-            if let Some(mut stamp) = Pixmap::new(render_w, render_h) {
-                let ldata = local.data();
-                let sdata = stamp.data_mut();
-                for (lp, sp) in ldata
-                    .as_chunks::<4>()
-                    .0
-                    .iter()
-                    .zip(sdata.as_chunks_mut::<4>().0.iter_mut())
-                {
-                    let a = lp[3] as u16;
-                    if a == 0 {
-                        continue;
-                    }
-                    let eff_a = (u.alpha() as u16 * a + 127) / 255;
-                    sp[0] = ((u.red() as u16 * eff_a + 127) / 255) as u8;
-                    sp[1] = ((u.green() as u16 * eff_a + 127) / 255) as u8;
-                    sp[2] = ((u.blue() as u16 * eff_a + 127) / 255) as u8;
-                    sp[3] = eff_a as u8;
-                }
-                let inv_scale = 1.0 / scale;
-                for step in (1..=depth).rev() {
-                    let op = if shading {
-                        (1.0 - (step as f32 / (depth as f32 + 2.0)) * 0.45).clamp(0.2, 1.0)
-                    } else {
-                        1.0
-                    };
-                    let stf = transform
-                        .pre_translate(dx * step as f32, dy * step as f32)
-                        .pre_scale(inv_scale, inv_scale);
-                    let pp = PixmapPaint {
-                        opacity: op,
-                        ..PixmapPaint::default()
-                    };
-                    pixmap.draw_pixmap(0, 0, stamp.as_ref(), &pp, stf, None);
-                }
-            }
-        }
-    }
-
-    // Undo the `scale` baked into `local` when applying `transform`
     let inv_scale = 1.0 / scale;
-    let tf = transform.pre_scale(inv_scale, inv_scale);
-    let paint = PixmapPaint::default();
-    pixmap.draw_pixmap(0, 0, local.as_ref(), &paint, tf, None);
+    let tf = transform
+        .pre_translate(-(pad_u as f32) * inv_scale, -(pad_u as f32) * inv_scale)
+        .pre_scale(inv_scale, inv_scale);
+    let paint = PixmapPaint {
+        opacity: layer_opacity.clamp(0.0, 1.0),
+        quality: FilterQuality::Bilinear,
+        ..PixmapPaint::default()
+    };
+    pixmap.draw_pixmap(0, 0, composed.as_ref(), &paint, tf, None);
+
+    let mut guard = text_cache.lock().unwrap_or_else(|e| e.into_inner());
+    if guard.len() >= 64 {
+        guard.clear();
+    }
+    guard.insert(
+        cache_key,
+        Arc::new(CachedTextLayer {
+            pixmap: composed,
+            pad: pad_u as f32,
+            scale,
+        }),
+    );
 }
 
 #[allow(clippy::too_many_arguments)]
