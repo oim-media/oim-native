@@ -1,27 +1,45 @@
 # OIM Native (`oim-render` & `liboim`)
 
+[![ci](https://github.com/oim-media/oim-native/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/oim-media/oim-native/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/oim-media/oim-native?label=release)](https://github.com/oim-media/oim-native/releases)
+[![binary](https://img.shields.io/badge/liboim-~5%20MB%20%C2%B7%200%20WebView-f59e0b)](https://github.com/oim-media/oim-native/releases)
+[![parity](https://img.shields.io/badge/OIM%202.0%20parity-37%2F48%20vectors-10b981)](crates/oim-render/examples/parity_render.rs)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
-Native PC and systems SDK for **[OIM (Object Interactive Media)](https://github.com/oim-media/oim)** — render signed, multilingual `.oim.png` cards, banners, and diagrams directly to **`RGBA8`** or **PNG** on Windows, macOS, and Linux with **zero WebView, zero browser, and zero extra network requests**.
+**Stop shipping 10 localized PNGs per banner in native PC apps.**
 
-Ship **one signed `.oim.png`** per promotional card or banner for every country and theme, and render it natively in **Rust, C, C++, C# (.NET/WinUI/WPF/Unity), Swift, Python, Qt, Unreal, or Godot**.
+Render **one signed, multilingual `.oim.png`** directly to **`RGBA8`** GPU textures or **PNG** on Windows, macOS, and Linux — **zero WebView, zero browser, zero extra network requests**.
+
+<p align="center">
+  <img src="docs/oim-native-demo.gif" alt="One .oim.png rendered natively in Spanish, English, French, German, and Portuguese by oim-render with zero WebView" width="380" />
+  <br />
+  <sub><em>One single <code>.oim.png</code> file rendered in 5 languages directly by <code>oim-render</code> (pure Rust CPU renderer, zero browser).</em></sub>
+</p>
+
+## Why OIM Native?
+
+| | Traditional localized banners | With OIM Native (`oim-render` / `liboim`) |
+|---|---|---|
+| **Assets per promo card** | 10 languages × 2 themes = **20 PNGs** | **1 signed `.oim.png`** |
+| **Runtime footprint** | Electron / CEF / WebView2 (~100+ MB) | **`~5 MB` DLL/SO/DYLIB, 0 WebView** |
+| **Language / theme switch** | Extra CDN fetch + cache churn | **0 HTTP requests (~30–40 ms CPU)** |
+| **Integrity** | Unsigned pixels | **Offline ECDSA P-256 + image seal** |
+| **Fallback** | — | Valid standard PNG anywhere |
+
+Built for native desktop launchers, storefronts, game engines, and tools in **Rust, C, C++, C# (.NET / WinUI / WPF / Unity), Swift, Python, Qt, Unreal, and Godot**.
 
 ---
 
-## Packages in this repository
+## Packages & Prebuilt Binaries
 
-| Target | Artifact | What it provides |
+| Target | Artifact | Where to get it |
 |---|---|---|
-| **Rust** | [`oim-render`](crates/oim-render) | Pure-Rust CPU renderer built on [`oim-media`](https://crates.io/crates/oim-media), `tiny-skia`, `cosmic-text`, and `resvg`. |
-| **C / C++ / C# / Swift / Python** | [`liboim`](crates/oim-ffi) + [`include/oim.h`](include/oim.h) | Stable C ABI shared/static library (`oim.dll`, `liboim.so`, `liboim.dylib`) + CMake target `oim::oim`. |
+| **Rust** | [`oim-render`](crates/oim-render) | Crate built on [`oim-media`](https://crates.io/crates/oim-media), `tiny-skia`, `cosmic-text`, and `resvg` |
+| **C / C++ / C# / Swift / Python** | [`liboim`](crates/oim-ffi) + [`include/oim.h`](include/oim.h) | Prebuilt `oim.dll`, `liboim.so`, `liboim.dylib` + `CMakeLists.txt` in [GitHub Releases](https://github.com/oim-media/oim-native/releases) |
 
 ---
 
 ## Quick Start — Rust
-
-```bash
-cargo add oim-render
-```
 
 ```rust
 use oim_render::{OimDocument, RenderOptions};
@@ -29,14 +47,14 @@ use oim_render::{OimDocument, RenderOptions};
 let bytes = std::fs::read("promo-card.oim.png")?;
 let doc = OimDocument::from_bytes(&bytes)?; // verifies ECDSA P-256 signature + image seal
 
-// Render the same file in Spanish and English — 0 extra downloads
+// Render the same file in any embedded language & palette — 0 extra downloads
 let es = doc.render(&RenderOptions {
     language: Some("es".into()),
     palette: Some("dark".into()),
     ..Default::default()
 })?;
 
-// `es.rgba` is straight RGBA8 (es.width * es.height * 4 bytes) ready for
+// `es.rgba` is straight RGBA8 (width * height * 4 bytes) ready for
 // DirectX, Vulkan, Metal, wgpu, Qt, WinUI, or PNG encoding:
 std::fs::write("promo-es.png", es.encode_png()?)?;
 ```
@@ -45,7 +63,7 @@ std::fs::write("promo-es.png", es.encode_png()?)?;
 
 ## Quick Start — C / C++
 
-Include [`include/oim.h`](include/oim.h) and link against `oim.dll.lib` / `liboim.so` / `liboim.dylib` (or use `CMakeLists.txt` target `oim::oim`):
+Include [`include/oim.h`](include/oim.h) and link against `oim.dll.lib` / `liboim.so` / `liboim.dylib` (or CMake target `oim::oim`):
 
 ```c
 #include "oim.h"
@@ -66,20 +84,24 @@ free(rgba);
 oim_free(doc);
 ```
 
-See [`examples/c/render_card.c`](examples/c/render_card.c) for a minimal C CLI program, [`examples/csharp/`](examples/csharp/README.md) for a reusable C# `.NET` wrapper (`OimNative.cs` + WinForms app consuming `oim.dll`), and [`examples/store-demo/`](examples/store-demo/README.md) for a cross-platform native store/launcher demo (Rust + `egui`, zero WebView).
+---
+
+## Runnable Samples
+
+- **[`examples/c/render_card.c`](examples/c/render_card.c)** — minimal C CLI program.
+- **[`examples/csharp/`](examples/csharp/README.md)** — reusable single-file `IDisposable` C# wrapper ([`OimNative.cs`](examples/csharp/OimNative.cs)) + native Windows WinForms app consuming `oim.dll` via `[DllImport]` (zero NuGets).
+- **[`examples/store-demo/`](examples/store-demo/README.md)** — cross-platform native desktop viewer (`eframe`/`egui`, zero WebView) with an optional masonry **Public Library** browser connected to `library.oim.media`.
 
 ---
 
-## What Phase 1 renders today
+## Supported OIM 2.0 Features (`37/48` Visual Parity)
 
 - Offline **ECDSA P-256 signature** & **image seal** verification (via `oim-media`)
-- **Base image** (`oim:base`) and embedded `data:image/png` layers (`cover`, `contain`, `fill`)
-- **Multilingual text** with embedded **WOFF 1.0 / TTF / OTF** fonts, alignment, weight, italic, line height, and text transforms
-- **Shapes**: rounded rectangles, ellipses, lines, polygons, stars, presets (`circle`, `pill`, `diamond`, `triangle`, `hexagon`), linear/radial gradients, strokes, drop shadows, rotation, and opacity
-- **SVG vector paths** (`geometry.kind == "paths"`) rendered via `resvg`
-- **Palettes / modes** (`light`, `dark`, custom variable modes)
-
-> **Planned for Phase 2:** keyframe/preset animation evaluation (`time_ms`), pointer hit-testing (`oim_hit_test`), and C# NuGet / Python bindings on top of `liboim`.
+- **Base image** (`oim:base`), `document.resources` references, and embedded **PNG / JPEG / WebP** layers (`cover`, `contain`, `fill`, `flipX`/`flipY`, `letterbox`)
+- **Multilingual text** with embedded **WOFF 1.0 / TTF / OTF** fonts, per-language scalar font sizes, gradient fills, 3D extrusion, inline `{mark}` spans, highlights, and decorations
+- **All 22 canonical preset shapes** (`burst`, `star`, `cloud`, `arch`, `heart`, `pill`, `bubble`, etc.), rounded rects, ellipses, linear/radial gradients + named presets, strokes, blend modes, and SVG paths (`resvg`)
+- **Masks** (`window` and `cutout`), **palettes / modes** (`light`, `dark`, variable bindings)
+- **Gaussian blur** (layers and drop shadows) and **backdrop / media filters** (`grayscale`, `sepia`, `invert`, `duotone`, `brightness`, `contrast`, `saturate`, `blur`)
 
 ---
 
@@ -89,12 +111,6 @@ See [`examples/c/render_card.c`](examples/c/render_card.c) for a minimal C CLI p
 cargo test --workspace
 cargo build --release --workspace
 ```
-
-Release artifacts:
-- Windows: `target/release/oim.dll`, `target/release/oim.dll.lib`, `target/release/oim.lib`
-- macOS: `target/release/liboim.dylib`, `target/release/liboim.a`
-- Linux: `target/release/liboim.so`, `target/release/liboim.a`
-- Header: `include/oim.h`
 
 ---
 
