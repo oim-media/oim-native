@@ -26,6 +26,10 @@ on:
         description: 'Publish oim-render wheels to PyPI (uses OIDC Trusted Publishing)'
         type: boolean
         default: false
+      viewer:
+        description: 'Build and upload standalone OIM Native Viewer binaries (Windows/Linux/macOS)'
+        type: boolean
+        default: true
 
 permissions:
   contents: read
@@ -73,9 +77,56 @@ jobs:
           name: liboim-${{ matrix.target }}
           path: liboim-${{ matrix.target }}.*
 
+  build-viewer:
+    if: inputs.binaries && inputs.viewer
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: windows-latest
+            target: windows-x64
+          - os: ubuntu-latest
+            target: linux-x64
+          - os: macos-latest
+            target: macos-arm64
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: dtolnay/rust-toolchain@stable
+      - name: Install Linux GUI dependencies
+        if: matrix.target == 'linux-x64'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            libgtk-3-dev libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev \
+            libxkbcommon-dev libfontconfig1-dev pkg-config
+      - run: cargo build --release --manifest-path examples/store-demo/Cargo.toml
+      - name: Package OIM Viewer (Windows)
+        if: matrix.target == 'windows-x64'
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force viewer-dist | Out-Null
+          Copy-Item examples/store-demo/target/release/oim-store-demo.exe viewer-dist/oim-viewer.exe
+          Copy-Item LICENSE, NOTICE viewer-dist/
+          Compress-Archive -Path viewer-dist/* -DestinationPath "oim-viewer-${{ matrix.target }}.zip"
+      - name: Package OIM Viewer (Unix)
+        if: matrix.target != 'windows-x64'
+        run: |
+          mkdir -p viewer-dist
+          cp examples/store-demo/target/release/oim-store-demo viewer-dist/oim-viewer
+          chmod +x viewer-dist/oim-viewer
+          cp LICENSE NOTICE viewer-dist/
+          tar -czf "oim-viewer-${{ matrix.target }}.tar.gz" -C viewer-dist .
+      - uses: actions/upload-artifact@v4
+        with:
+          name: oim-viewer-${{ matrix.target }}
+          path: oim-viewer-${{ matrix.target }}.*
+
   publish-release:
-    needs: build-binaries
-    if: inputs.binaries
+    needs: [build-binaries, build-viewer]
+    if: always() && inputs.binaries && needs.build-binaries.result == 'success'
     runs-on: ubuntu-latest
     permissions:
       contents: write
