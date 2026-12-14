@@ -66,6 +66,8 @@ struct NativeViewerApp {
     preview_tex: Option<egui::TextureHandle>,
     lang_blur_start: Option<Instant>,
     lang_blur_tex: Option<egui::TextureHandle>,
+    frame_buf: Vec<u8>,
+    last_viewport_px: (u32, u32),
     load_seq: u64,
     error_banner: Option<String>,
 
@@ -97,6 +99,8 @@ impl NativeViewerApp {
             preview_tex: None,
             lang_blur_start: None,
             lang_blur_tex: None,
+            frame_buf: Vec::new(),
+            last_viewport_px: (1120, 680),
             load_seq: 0,
             error_banner: None,
             show_library: false,
@@ -111,24 +115,32 @@ impl NativeViewerApp {
         }
     }
 
-    fn open_local_path(&mut self, path: &std::path::Path) {
-        self.error_banner = None;
+    fn open_local_path(&mut self, path: &std::path::Path, ctx: egui::Context) {
+        self.load_seq = self.load_seq.wrapping_add(1);
+        let seq = self.load_seq;
         let title = path
             .file_name()
             .and_then(|s| s.to_str())
             .unwrap_or("local.oim.png")
             .to_string();
-        match std::fs::read(path) {
-            Ok(bytes) => {
-                let doc_res = OimDocument::from_bytes(&bytes)
-                    .or_else(|_| OimDocument::from_bytes_with_policy(&bytes, false));
-                match doc_res {
-                    Ok(doc) => self.set_active_work(title, bytes.len(), doc),
-                    Err(e) => self.error_banner = Some(format!("Failed to open {title}: {e}")),
-                }
-            }
-            Err(e) => self.error_banner = Some(format!("Failed to read {title}: {e}")),
-        }
+        self.loading_work = Some(title.clone());
+        self.preview_tex = None;
+        self.show_library = false;
+        self.error_banner = None;
+        let tx = self.tx.clone();
+        let path_buf = path.to_path_buf();
+        let preferred_lang = self.selected_lang.clone();
+        let preferred_palette = self.selected_palette.clone();
+        let avail_px = self.last_viewport_px;
+        std::thread::spawn(move || {
+            let result = (|| -> Result<(usize, Box<OimDocument>, oim_render::RenderedImage, f32), String> {
+                let bytes = std::fs::read(&path_buf)
+                    .map_err(|e| format!("Failed to read {title}: {e}"))?;
+                hydrate_oim_bytes(&bytes, &preferred_lang, preferred_palette, avail_px)
+            })();
+            let _ = tx.send(BgEvent::WorkLoaded { seq, title, result });
+            ctx.request_repaint();
+        });
     }
 
     fn set_active_work(&mut self, title: String, byte_len: usize, doc: OimDocument) {
@@ -161,10 +173,7 @@ impl NativeViewerApp {
             return;
         };
         let start = Instant::now();
-        let w = work.doc.width().min(1280);
-        let h = ((work.doc.height() as f32 / work.doc.width().max(1) as f32) * w as f32)
-            .round()
-            .max(1.0) as u32;
+        let (w, h) = target_render_size(&work.doc, self.last_viewport_px);
         let time_ms = if self.playing {
             Some(
                 self.anim_start
@@ -184,11 +193,15 @@ impl NativeViewerApp {
             letterbox: false,
             time_ms,
         };
-        if let Ok(rendered) = work.doc.render(&opts) {
+        let needed = (w as usize) * (h as usize) * 4;
+        if self.frame_buf.len() != needed {
+            self.frame_buf.resize(needed, 0);
+        }
+        if let Ok((rw, rh)) = work.doc.render_into(&opts, &mut self.frame_buf) {
             work.last_render_ms = start.elapsed().as_secs_f32() * 1000.0;
             let color_img = egui::ColorImage::from_rgba_unmultiplied(
-                [rendered.width as usize, rendered.height as usize],
-                &rendered.rgba,
+                [rw as usize, rh as usize],
+                &self.frame_buf[..(rw as usize) * (rh as usize) * 4],
             );
             if let Some(tex) = work.texture.as_mut() {
                 tex.set(color_img, egui::TextureOptions::LINEAR);
@@ -320,6 +333,7 @@ impl NativeViewerApp {
         let title = item.title.clone();
         let preferred_lang = self.selected_lang.clone();
         let preferred_palette = self.selected_palette.clone();
+        let avail_px = self.last_viewport_px;
         std::thread::spawn(move || {
             let result = (|| -> Result<(usize, Box<OimDocument>, oim_render::RenderedImage, f32), String> {
                 let mut resp = ureq::get(&url)
@@ -331,39 +345,7 @@ impl NativeViewerApp {
                     .limit(25 * 1024 * 1024)
                     .read_to_vec()
                     .map_err(|e| format!("Read failed: {e}"))?;
-                let file_len = bytes.len();
-                let doc = OimDocument::from_bytes(&bytes)
-                    .or_else(|_| OimDocument::from_bytes_with_policy(&bytes, false))
-                    .map_err(|e| format!("OIM decode failed: {e}"))?;
-                let lang = if doc
-                    .languages()
-                    .iter()
-                    .any(|l| l.eq_ignore_ascii_case(&preferred_lang))
-                {
-                    preferred_lang
-                } else {
-                    doc.languages()
-                        .first()
-                        .cloned()
-                        .unwrap_or_else(|| "es".to_string())
-                };
-                let w = doc.width().min(1280);
-                let h = ((doc.height() as f32 / doc.width().max(1) as f32) * w as f32)
-                    .round()
-                    .max(1.0) as u32;
-                let t0 = Instant::now();
-                let rendered = doc
-                    .render(&RenderOptions {
-                        language: Some(lang),
-                        palette: preferred_palette,
-                        width: Some(w),
-                        height: Some(h),
-                        letterbox: false,
-                        time_ms: None,
-                    })
-                    .map_err(|e| format!("Initial render failed: {e}"))?;
-                let render_ms = t0.elapsed().as_secs_f32() * 1000.0;
-                Ok((file_len, Box::new(doc), rendered, render_ms))
+                hydrate_oim_bytes(&bytes, &preferred_lang, preferred_palette, avail_px)
             })();
             let _ = tx.send(BgEvent::WorkLoaded { seq, title, result });
             ctx.request_repaint();
@@ -463,7 +445,7 @@ impl eframe::App for NativeViewerApp {
                 .collect()
         });
         if let Some(first) = dropped.first() {
-            self.open_local_path(first);
+            self.open_local_path(first, ctx.clone());
         }
 
         // Top toolbar (minimal, Tauri-viewer style)
@@ -478,7 +460,7 @@ impl eframe::App for NativeViewerApp {
                         .add_filter("OIM Image", &["png", "oim"])
                         .pick_file()
                 {
-                    self.open_local_path(&path);
+                    self.open_local_path(&path, ctx.clone());
                 }
 
                 let lib_btn = ui.selectable_label(self.show_library, "Library");
@@ -659,6 +641,17 @@ impl NativeViewerApp {
         let pad = 16.0;
         let max_w = (avail.x - pad * 2.0).max(64.0);
         let max_h = (avail.y - pad * 2.0).max(64.0);
+        let dpr = ui.ctx().pixels_per_point().max(1.0);
+        let vp_px = (
+            ((max_w * dpr).round() as u32).max(64),
+            ((max_h * dpr).round() as u32).max(64),
+        );
+        if vp_px.0.abs_diff(self.last_viewport_px.0) >= 16
+            || vp_px.1.abs_diff(self.last_viewport_px.1) >= 16
+        {
+            self.last_viewport_px = vp_px;
+            self.dirty = true;
+        }
         let tex_size = tex.size_vec2();
         let scale = (max_w / tex_size.x).min(max_h / tex_size.y);
         let draw_size = egui::vec2(tex_size.x * scale, tex_size.y * scale);
@@ -823,6 +816,55 @@ impl NativeViewerApp {
             self.open_library_item(&item, ctx.clone());
         }
     }
+}
+
+fn target_render_size(doc: &OimDocument, avail_px: (u32, u32)) -> (u32, u32) {
+    let dw = doc.width().max(1) as f32;
+    let dh = doc.height().max(1) as f32;
+    let max_w = (avail_px.0.max(64) as f32).min(dw).min(1280.0);
+    let max_h = (avail_px.1.max(64) as f32).min(dh).min(1280.0);
+    let scale = (max_w / dw).min(max_h / dh).min(1.0);
+    let w = ((dw * scale).round() as u32).max(1);
+    let h = ((dh * scale).round() as u32).max(1);
+    (w, h)
+}
+
+fn hydrate_oim_bytes(
+    bytes: &[u8],
+    preferred_lang: &str,
+    preferred_palette: Option<String>,
+    avail_px: (u32, u32),
+) -> Result<(usize, Box<OimDocument>, oim_render::RenderedImage, f32), String> {
+    let file_len = bytes.len();
+    let doc = OimDocument::from_bytes(bytes)
+        .or_else(|_| OimDocument::from_bytes_with_policy(bytes, false))
+        .map_err(|e| format!("OIM decode failed: {e}"))?;
+    let lang = if doc
+        .languages()
+        .iter()
+        .any(|l| l.eq_ignore_ascii_case(preferred_lang))
+    {
+        preferred_lang.to_string()
+    } else {
+        doc.languages()
+            .first()
+            .cloned()
+            .unwrap_or_else(|| "es".to_string())
+    };
+    let (w, h) = target_render_size(&doc, avail_px);
+    let t0 = Instant::now();
+    let rendered = doc
+        .render(&RenderOptions {
+            language: Some(lang),
+            palette: preferred_palette,
+            width: Some(w),
+            height: Some(h),
+            letterbox: false,
+            time_ms: None,
+        })
+        .map_err(|e| format!("Initial render failed: {e}"))?;
+    let render_ms = t0.elapsed().as_secs_f32() * 1000.0;
+    Ok((file_len, Box::new(doc), rendered, render_ms))
 }
 
 fn parse_aspect_ratio(s: &str) -> Option<f32> {
