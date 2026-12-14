@@ -102,6 +102,7 @@ oim_free(doc);
 - **All 22 canonical preset shapes** (`burst`, `star`, `cloud`, `arch`, `heart`, `pill`, `bubble`, etc.), rounded rects, ellipses, linear/radial gradients + named presets, strokes, blend modes, and SVG paths (`resvg`)
 - **Masks** (`window` and `cutout`), **palettes / modes** (`light`, `dark`, variable bindings)
 - **Gaussian blur** (layers and drop shadows) and **backdrop / media filters** (`grayscale`, `sepia`, `invert`, `duotone`, `brightness`, `contrast`, `saturate`, `blur`)
+- **Keyframe animations & hit-testing** (`RenderOptions.time_ms` / `oim_render_rgba_at` with cubic-bezier easing, `oim_has_animations`, and `oim_hit_test`)
 
 ---
 
