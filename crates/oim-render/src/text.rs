@@ -236,10 +236,31 @@ pub fn render_text_layer(
     buffer.set_wrap(font_system, Wrap::WordOrGlyph);
     buffer.set_size(font_system, Some(body_w), Some(render_h as f32));
 
+    let default_family = if explicit_family.is_none() {
+        let db = font_system.db();
+        if db.faces().any(|f| {
+            f.families
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("Arial"))
+        }) {
+            Family::Name("Arial")
+        } else if db.faces().any(|f| {
+            f.families
+                .iter()
+                .any(|(n, _)| n.eq_ignore_ascii_case("Liberation Sans"))
+        }) {
+            Family::Name("Liberation Sans")
+        } else {
+            Family::SansSerif
+        }
+    } else {
+        Family::SansSerif
+    };
+
     let base_attrs = Attrs::new()
         .family(match explicit_family {
             Some(name) => Family::Name(name),
-            None => Family::Name("Arial"),
+            None => default_family,
         })
         .weight(Weight(weight_num))
         .style(if italic { Style::Italic } else { Style::Normal })

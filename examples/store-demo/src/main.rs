@@ -180,8 +180,12 @@ impl NativeViewerApp {
                 [rendered.width as usize, rendered.height as usize],
                 &rendered.rgba,
             );
-            let tex = ctx.load_texture("oim-viewer-main", color_img, egui::TextureOptions::LINEAR);
-            work.texture = Some(tex);
+            if let Some(tex) = work.texture.as_mut() {
+                tex.set(color_img, egui::TextureOptions::LINEAR);
+            } else {
+                let tex = ctx.load_texture("oim-viewer-main", color_img, egui::TextureOptions::LINEAR);
+                work.texture = Some(tex);
+            }
         }
         self.dirty = false;
     }
@@ -369,7 +373,7 @@ impl eframe::App for NativeViewerApp {
         self.poll_bg(ctx);
         if self.playing && !self.show_library && self.work.is_some() {
             self.dirty = true;
-            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+            ctx.request_repaint_after(std::time::Duration::from_millis(16));
         }
         if self.dirty {
             self.rerender_work(ctx);

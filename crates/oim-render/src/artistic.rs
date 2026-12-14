@@ -11,8 +11,13 @@ use crate::color::ColorContext;
 use crate::woff::decode_font_to_sfnt;
 use base64::Engine as _;
 use serde_json::Value;
-use std::sync::Arc;
+use std::collections::HashMap;
+use std::collections::hash_map::DefaultHasher;
+use std::hash::{Hash, Hasher};
+use std::sync::{Arc, Mutex};
 use tiny_skia::{Color, Pixmap, PixmapPaint, Transform};
+
+pub type ArtisticCache = Mutex<HashMap<(u64, u32, u32), Arc<Pixmap>>>;
 
 struct ExtrusionStep {
     dx: f32,
@@ -189,6 +194,7 @@ fn resolve_scalar_f32(val: &Value, lang: &str) -> Option<f32> {
 pub fn render_artistic_text_layer(
     pixmap: &mut Pixmap,
     fontdb: &Arc<resvg::usvg::fontdb::Database>,
+    cache: &ArtisticCache,
     layer: &Value,
     lang: &str,
     colors: &ColorContext,
@@ -444,31 +450,52 @@ pub fn render_artistic_text_layer(
         r#"<svg xmlns="http://www.w3.org/2000/svg" width="{vb_w}" height="{vb_h}" viewBox="{vb_x} {vb_y} {vb_w} {vb_h}"><defs>{gradient_svg}{path_def}</defs><g>{content_svg}</g></svg>"#
     );
 
-    let opts = resvg::usvg::Options {
-        fontdb: Arc::clone(fontdb),
-        ..resvg::usvg::Options::default()
-    };
-    let Ok(tree) = resvg::usvg::Tree::from_str(&svg, &opts) else {
-        return;
-    };
+    // Rasterize at native viewBox resolution once and cache across animation frames.
+    let pw = vb_w.ceil().clamp(1.0, 4096.0) as u32;
+    let ph = vb_h.ceil().clamp(1.0, 4096.0) as u32;
+    let mut hasher = DefaultHasher::new();
+    svg.hash(&mut hasher);
+    let key = (hasher.finish(), pw, ph);
 
-    let scale = (transform.sx.hypot(transform.ky)).max(0.01);
-    let pw = (vb_w * scale).ceil().clamp(1.0, 4096.0) as u32;
-    let ph = (vb_h * scale).ceil().clamp(1.0, 4096.0) as u32;
-    let Some(mut local) = Pixmap::new(pw, ph) else {
-        return;
+    let local = if let Some(cached) = cache
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .get(&key)
+        .cloned()
+    {
+        cached
+    } else {
+        let opts = resvg::usvg::Options {
+            fontdb: Arc::clone(fontdb),
+            ..resvg::usvg::Options::default()
+        };
+        let Ok(tree) = resvg::usvg::Tree::from_str(&svg, &opts) else {
+            return;
+        };
+        let Some(mut pm) = Pixmap::new(pw, ph) else {
+            return;
+        };
+        let sx = pw as f32 / vb_w;
+        let sy = ph as f32 / vb_h;
+        resvg::render(&tree, Transform::from_scale(sx, sy), &mut pm.as_mut());
+        let arc = Arc::new(pm);
+        let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if guard.len() >= 32 {
+            guard.clear();
+        }
+        guard.insert(key, Arc::clone(&arc));
+        arc
     };
 
     let sx = pw as f32 / vb_w;
     let sy = ph as f32 / vb_h;
-    resvg::render(&tree, Transform::from_scale(sx, sy), &mut local.as_mut());
-
     let paint = PixmapPaint {
         opacity: layer_opacity.clamp(0.0, 1.0),
+        quality: tiny_skia::FilterQuality::Bilinear,
         ..PixmapPaint::default()
     };
     let tf = transform
         .pre_translate(-pad, -pad)
         .pre_scale(1.0 / sx, 1.0 / sy);
-    pixmap.draw_pixmap(0, 0, local.as_ref(), &paint, tf, None);
+    pixmap.draw_pixmap(0, 0, local.as_ref().as_ref(), &paint, tf, None);
 }

@@ -18,7 +18,7 @@ mod text;
 mod woff;
 
 use crate::animate::{evaluate_layer_animation, has_animations, hit_test_layers};
-use crate::artistic::{build_svg_fontdb, render_artistic_text_layer};
+use crate::artistic::{ArtisticCache, build_svg_fontdb, render_artistic_text_layer};
 use crate::color::ColorContext;
 use crate::effects::{apply_image_filters, gaussian_blur};
 use crate::geometry::{
@@ -29,10 +29,11 @@ use crate::paint::{
     pixmap_to_straight_rgba, resolve_resource,
 };
 use crate::text::{build_font_system, render_text_layer};
-use cosmic_text::SwashCache;
+use cosmic_text::{FontSystem, SwashCache};
 use serde_json::Value;
+use std::collections::HashMap;
 use std::fmt;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
 use tiny_skia::{FillRule, PathBuilder, Pixmap, Rect, Transform};
 
@@ -118,6 +119,11 @@ pub struct OimDocument {
     canvas_width: u32,
     canvas_height: u32,
     languages: Vec<String>,
+    font_system: OnceLock<Mutex<FontSystem>>,
+    swash_cache: Mutex<SwashCache>,
+    svg_fontdb: OnceLock<Arc<resvg::usvg::fontdb::Database>>,
+    artistic_cache: ArtisticCache,
+    image_cache: Mutex<HashMap<String, Arc<Pixmap>>>,
 }
 
 impl OimDocument {
@@ -153,6 +159,11 @@ impl OimDocument {
             canvas_width: cw,
             canvas_height: ch,
             languages,
+            font_system: OnceLock::new(),
+            swash_cache: Mutex::new(SwashCache::new()),
+            svg_fontdb: OnceLock::new(),
+            artistic_cache: Mutex::new(HashMap::new()),
+            image_cache: Mutex::new(HashMap::new()),
         })
     }
 
@@ -276,16 +287,21 @@ impl OimDocument {
             }
         }
 
-        let mut font_system = build_font_system(&self.metadata);
-        let mut swash_cache = SwashCache::new();
-        let mut svg_fontdb: Option<Arc<resvg::usvg::fontdb::Database>> = None;
+        let mut font_system = self
+            .font_system
+            .get_or_init(|| Mutex::new(build_font_system(&self.metadata)))
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let mut swash_cache = self
+            .swash_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
 
         for layer in layers {
             self.render_layer(
                 &mut pixmap,
                 &mut font_system,
                 &mut swash_cache,
-                &mut svg_fontdb,
                 layer,
                 &active_lang,
                 &colors,
@@ -313,7 +329,6 @@ impl OimDocument {
         pixmap: &mut Pixmap,
         font_system: &mut cosmic_text::FontSystem,
         swash_cache: &mut SwashCache,
-        svg_fontdb: &mut Option<Arc<resvg::usvg::fontdb::Database>>,
         layer: &Value,
         lang: &str,
         colors: &ColorContext,
@@ -398,7 +413,6 @@ impl OimDocument {
                 &mut offscreen,
                 font_system,
                 swash_cache,
-                svg_fontdb,
                 layer,
                 layer_type,
                 lang,
@@ -430,7 +444,6 @@ impl OimDocument {
             pixmap,
             font_system,
             swash_cache,
-            svg_fontdb,
             layer,
             layer_type,
             lang,
@@ -453,7 +466,6 @@ impl OimDocument {
         pixmap: &mut Pixmap,
         font_system: &mut cosmic_text::FontSystem,
         swash_cache: &mut SwashCache,
-        svg_fontdb: &mut Option<Arc<resvg::usvg::fontdb::Database>>,
         layer: &Value,
         layer_type: &str,
         lang: &str,
@@ -501,7 +513,6 @@ impl OimDocument {
                             pixmap,
                             font_system,
                             swash_cache,
-                            svg_fontdb,
                             child,
                             lang,
                             colors,
@@ -528,12 +539,15 @@ impl OimDocument {
                         }
                     } else if let Some(uri) = src_str
                         && uri.starts_with("data:image/")
-                        && let Some(mut pm) = decode_data_uri_pixmap(uri)
+                        && let Some(cached) = self.cached_data_uri(uri)
                     {
                         if let Some(filters) = img.get("filters") {
+                            let mut pm = (*cached).clone();
                             apply_image_filters(&mut pm, filters, 1.0);
+                            draw_fitted_pixmap(pixmap, &pm, w, h, fit, tf, opacity);
+                        } else {
+                            draw_fitted_pixmap(pixmap, &cached, w, h, fit, tf, opacity);
                         }
-                        draw_fitted_pixmap(pixmap, &pm, w, h, fit, tf, opacity);
                     }
                 }
             }
@@ -583,8 +597,21 @@ impl OimDocument {
             }
             "text" => {
                 if layer.get("text").and_then(|t| t.get("artistic")).is_some() {
-                    let db = svg_fontdb.get_or_insert_with(|| build_svg_fontdb(&self.metadata));
-                    render_artistic_text_layer(pixmap, db, layer, lang, colors, w, h, tf, opacity);
+                    let db = self
+                        .svg_fontdb
+                        .get_or_init(|| build_svg_fontdb(&self.metadata));
+                    render_artistic_text_layer(
+                        pixmap,
+                        db,
+                        &self.artistic_cache,
+                        layer,
+                        lang,
+                        colors,
+                        w,
+                        h,
+                        tf,
+                        opacity,
+                    );
                 } else {
                     render_text_layer(
                         pixmap,
@@ -602,6 +629,24 @@ impl OimDocument {
             }
             _ => {}
         }
+    }
+
+    fn cached_data_uri(&self, uri: &str) -> Option<Arc<Pixmap>> {
+        if let Some(pm) = self
+            .image_cache
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(uri)
+            .cloned()
+        {
+            return Some(pm);
+        }
+        let pm = Arc::new(decode_data_uri_pixmap(uri)?);
+        let mut cache = self.image_cache.lock().unwrap_or_else(|e| e.into_inner());
+        if cache.len() < 64 {
+            cache.insert(uri.to_string(), Arc::clone(&pm));
+        }
+        Some(pm)
     }
 }
 
