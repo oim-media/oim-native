@@ -19,7 +19,11 @@ on:
         type: boolean
         default: true
       nuget:
-        description: 'Publish Oim.Native to NuGet.org (uses OIDC Trusted Publishing)'
+        description: 'Publish OimMedia.Native to NuGet.org (uses OIDC Trusted Publishing)'
+        type: boolean
+        default: false
+      pypi:
+        description: 'Publish oim-render wheels to PyPI (uses OIDC Trusted Publishing)'
         type: boolean
         default: false
 
@@ -142,6 +146,55 @@ jobs:
         if: inputs.nuget
         run: |
           dotnet nuget push nupkg/*.nupkg --api-key "${{ steps.nuget-login.outputs.NUGET_API_KEY }}" --source https://api.nuget.org/v3/index.json
+
+  pack-python:
+    needs: build-binaries
+    if: inputs.binaries || inputs.pypi
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+      id-token: write
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.tag }}
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+      - name: Build platform wheels (Windows x64, Linux x64, macOS arm64)
+        env:
+          TAG: ${{ inputs.tag }}
+        run: |
+          VERSION="${TAG#v}"
+          mkdir -p /tmp/py-win /tmp/py-linux /tmp/py-macos dist-wheels
+          unzip -j artifacts/liboim-windows-x64.zip 'lib/oim.dll' -d /tmp/py-win
+          tar -xzf artifacts/liboim-linux-x64.tar.gz -C /tmp/py-linux
+          tar -xzf artifacts/liboim-macos-arm64.tar.gz -C /tmp/py-macos
+          python bindings/python/scripts/pack_wheel.py --version "$VERSION" --platform-tag win_amd64 --lib /tmp/py-win/oim.dll --out dist-wheels
+          python bindings/python/scripts/pack_wheel.py --version "$VERSION" --platform-tag manylinux_2_17_x86_64 --lib /tmp/py-linux/lib/liboim.so --out dist-wheels
+          python bindings/python/scripts/pack_wheel.py --version "$VERSION" --platform-tag macosx_11_0_arm64 --lib /tmp/py-macos/lib/liboim.dylib --out dist-wheels
+      - name: Smoke-test Linux wheel
+        run: |
+          python -m pip install --no-deps dist-wheels/*manylinux*.whl
+          python -m unittest discover -s bindings/python/tests -v
+      - name: Upload wheels to GitHub Release
+        if: inputs.binaries
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ inputs.tag }}
+        run: |
+          gh release view "$TAG" -R "$GITHUB_REPOSITORY" >/dev/null 2>&1 \
+            || gh release create "$TAG" -R "$GITHUB_REPOSITORY" --title "OIM Native $TAG" --generate-notes
+          gh release upload "$TAG" dist-wheels/*.whl -R "$GITHUB_REPOSITORY" --clobber
+      - name: Publish oim-render to PyPI
+        if: inputs.pypi
+        uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist-wheels/
 
   publish-crates:
     if: inputs.crates

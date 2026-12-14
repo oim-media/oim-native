@@ -38,7 +38,8 @@ Built for native desktop launchers, storefronts, game engines, and tools in **Ru
 |---|---|---|
 | **Rust** | [`oim-render`](crates/oim-render) | `cargo add oim-render` (built on [`oim-media`](https://crates.io/crates/oim-media), `tiny-skia`, `cosmic-text`, `resvg`) |
 | **C# / .NET / Unity** | [`OimMedia.Native`](bindings/dotnet/Oim.Native) | `dotnet add package OimMedia.Native` (`netstandard2.0` + `net8.0`, bundles `oim.dll` / `.so` / `.dylib`) |
-| **C / C++ / Swift / Python** | [`liboim`](crates/oim-ffi) + [`include/oim.h`](include/oim.h) | Prebuilt `oim.dll`, `liboim.so`, `liboim.dylib` + `CMakeLists.txt` in [GitHub Releases](https://github.com/oim-media/oim-native/releases) |
+| **Python** | [`oim-render`](bindings/python) | `pip install oim-render` (prebuilt wheels for Windows/Linux/macOS, Pillow & NumPy helpers) |
+| **C / C++ / Swift** | [`liboim`](crates/oim-ffi) + [`include/oim.h`](include/oim.h) | Prebuilt `oim.dll`, `liboim.so`, `liboim.dylib` + `CMakeLists.txt` in [GitHub Releases](https://github.com/oim-media/oim-native/releases) |
 
 ---
 

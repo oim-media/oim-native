@@ -1,0 +1,45 @@
+# Copyright (c) 2026 Xue Studios LLC
+# SPDX-License-Identifier: Apache-2.0
+
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "oim-render"
+version = "0.2.3"
+description = "Pure-native CPU renderer for signed, multilingual .oim.png interactive images (RGBA8, PNG, Pillow, NumPy) — zero WebView, zero browser."
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.9"
+authors = [{ name = "Xue Studios LLC", email = "support@oim.media" }]
+keywords = ["oim", "image", "multilingual", "renderer", "png", "rgba", "pillow", "numpy", "graphics"]
+classifiers = [
+    "Development Status :: 4 - Beta",
+    "Intended Audience :: Developers",
+    "License :: OSI Approved :: Apache Software License",
+    "Operating System :: MacOS :: MacOS X",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: 3.9",
+    "Programming Language :: Python :: 3.10",
+    "Programming Language :: Python :: 3.11",
+    "Programming Language :: Python :: 3.12",
+    "Programming Language :: Python :: 3.13",
+    "Programming Language :: Rust",
+    "Topic :: Multimedia :: Graphics",
+    "Typing :: Typed",
+]
+
+[project.urls]
+Homepage = "https://oim.media"
+Repository = "https://github.com/oim-media/oim-native"
+Documentation = "https://oim.media/docs"
+Issues = "https://github.com/oim-media/oim-native/issues"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.setuptools.package-data]
+oim_render = ["py.typed", "_lib/*"]
