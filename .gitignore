@@ -4,5 +4,6 @@
 **/obj/
 *.png
 !tests/fixtures/*.png
+!bindings/dotnet/Oim.Native/icon.png
 .DS_Store
 Thumbs.db
