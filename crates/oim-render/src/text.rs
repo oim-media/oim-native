@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::color::ColorContext;
+use crate::effects::gaussian_blur;
 use crate::paint::build_paint;
 use crate::woff::decode_font_to_sfnt;
 use base64::Engine as _;
@@ -10,7 +11,7 @@ use cosmic_text::{
     SwashCache, Weight, Wrap,
 };
 use serde_json::Value;
-use tiny_skia::{Color, FillRule, PathBuilder, Pixmap, PixmapPaint, Rect, Transform};
+use tiny_skia::{Color, FillRule, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Transform};
 
 /// Build a `FontSystem` populated with all embedded fonts from the OIM document (WOFF/TTF/OTF)
 /// plus system fonts as fallback.
@@ -56,19 +57,31 @@ pub fn render_text_layer(
 
     // Parse inline `{mark}...{/mark}` spans into rich segments if `text.marks` is present
     let marks_map = text_block.get("marks").and_then(Value::as_object);
-    let segments = parse_marked_segments(&text, marks_map);
-    let plain_text: String = segments.iter().map(|(s, _)| s.as_str()).collect();
-    text = plain_text;
+    let mut segments = parse_marked_segments(&text, marks_map);
 
-    // Text transform
+    // Text transform (applied per segment so mark byte ranges stay exact)
     if let Some(tr) = text_block.get("transform").and_then(Value::as_str) {
-        text = match tr {
-            "uppercase" => text.to_uppercase(),
-            "lowercase" => text.to_lowercase(),
-            "capitalize" => capitalize_words(&text),
-            _ => text,
-        };
+        for (seg, _) in &mut segments {
+            *seg = match tr {
+                "uppercase" => seg.to_uppercase(),
+                "lowercase" => seg.to_lowercase(),
+                "capitalize" => capitalize_words(seg),
+                _ => std::mem::take(seg),
+            };
+        }
     }
+
+    let mut mark_byte_ranges: Vec<(usize, usize, String)> = Vec::new();
+    let mut plain_text = String::new();
+    for (seg, mk) in &segments {
+        let start = plain_text.len();
+        plain_text.push_str(seg);
+        let end = plain_text.len();
+        if let Some(key) = mk {
+            mark_byte_ranges.push((start, end, key.clone()));
+        }
+    }
+    text = plain_text;
 
     let font_obj = text_block.get("font");
     let family_name = font_obj
@@ -196,6 +209,67 @@ pub fn render_text_layer(
     let Some(mut local) = Pixmap::new(render_w, render_h) else {
         return;
     };
+
+    // Draw inline mark-level highlights (`marks[key].highlight`, e.g. `{key}DARK COCOA{/key}`)
+    if let Some(marks) = marks_map
+        && !mark_byte_ranges.is_empty()
+    {
+        for (m_start, m_end, m_key) in &mark_byte_ranges {
+            let Some(hl) = marks.get(m_key).and_then(|m| m.get("highlight")) else {
+                continue;
+            };
+            if !hl.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
+                continue;
+            }
+            let Some(hl_col) = hl
+                .get("color")
+                .and_then(|c| colors.resolve_color(c, layer_opacity))
+            else {
+                continue;
+            };
+            let mut hp = Paint::default();
+            hp.set_color(hl_col);
+            hp.anti_alias = true;
+            let is_marker = hl.get("style").and_then(Value::as_str) == Some("marker");
+            let pad_x = font_size * scale * 0.14;
+            for run in buffer.layout_runs() {
+                let mut x0 = f32::INFINITY;
+                let mut x1 = f32::NEG_INFINITY;
+                for g in run.glyphs {
+                    if g.end > *m_start && g.start < *m_end {
+                        x0 = x0.min(g.x);
+                        x1 = x1.max(g.x + g.w);
+                    }
+                }
+                if x1 > x0 {
+                    let top = if is_marker {
+                        run.line_top + run.line_height * 0.45
+                    } else {
+                        run.line_top
+                    };
+                    let height = if is_marker {
+                        run.line_height * 0.52
+                    } else {
+                        run.line_height
+                    };
+                    if let Some(rect) = Rect::from_xywh(
+                        (x0 - pad_x).max(0.0),
+                        top,
+                        (x1 - x0) + pad_x * 2.0,
+                        height,
+                    ) {
+                        local.fill_path(
+                            &PathBuilder::from_rect(rect),
+                            &hp,
+                            FillRule::Winding,
+                            Transform::identity(),
+                            None,
+                        );
+                    }
+                }
+            }
+        }
+    }
 
     // Draw text-level highlight (`box` / `marker`) behind glyphs if enabled
     if let Some(hl) = text_block.get("highlight")
@@ -353,6 +427,118 @@ pub fn render_text_layer(
                 lp[1] = ((gp[1] as u16 * a + 127) / 255) as u8;
                 lp[2] = ((gp[2] as u16 * a + 127) / 255) as u8;
                 lp[3] = ((gp[3] as u16 * a + 127) / 255) as u8;
+            }
+        }
+    }
+
+    // Text drop shadows (`layer.effects` with `kind == "shadow"`)
+    if let Some(effects) = layer.get("effects").and_then(Value::as_array) {
+        let inv_scale = 1.0 / scale;
+        for fx in effects {
+            if fx.get("kind").and_then(Value::as_str) == Some("shadow")
+                && !fx.get("inner").and_then(Value::as_bool).unwrap_or(false)
+            {
+                let sx = fx.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                let sy = fx.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                let blur = fx.get("blur").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                let op = fx.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                let col = fx
+                    .get("color")
+                    .and_then(|c| colors.resolve_color(c, op * layer_opacity))
+                    .unwrap_or(Color::BLACK);
+                let u = col.to_color_u8();
+                let pad = ((blur * 1.5) * scale).ceil().clamp(0.0, 64.0) as u32;
+                let sw = render_w + pad * 2;
+                let sh = render_h + pad * 2;
+                if let Some(mut shadow_pm) = Pixmap::new(sw, sh) {
+                    let ldata = local.data();
+                    let sdata = shadow_pm.data_mut();
+                    for py in 0..render_h {
+                        for px in 0..render_w {
+                            let src_i = ((py * render_w + px) * 4) as usize;
+                            let a = ldata[src_i + 3] as u16;
+                            if a == 0 {
+                                continue;
+                            }
+                            let dst_i = (((py + pad) * sw + (px + pad)) * 4) as usize;
+                            let eff_a = (u.alpha() as u16 * a + 127) / 255;
+                            sdata[dst_i] = ((u.red() as u16 * eff_a + 127) / 255) as u8;
+                            sdata[dst_i + 1] = ((u.green() as u16 * eff_a + 127) / 255) as u8;
+                            sdata[dst_i + 2] = ((u.blue() as u16 * eff_a + 127) / 255) as u8;
+                            sdata[dst_i + 3] = eff_a as u8;
+                        }
+                    }
+                    if blur > 0.1 {
+                        gaussian_blur(&mut shadow_pm, (blur * 0.5) * scale);
+                    }
+                    let stf = transform
+                        .pre_translate(sx - pad as f32 * inv_scale, sy - pad as f32 * inv_scale)
+                        .pre_scale(inv_scale, inv_scale);
+                    pixmap.draw_pixmap(0, 0, shadow_pm.as_ref(), &PixmapPaint::default(), stf, None);
+                }
+            }
+        }
+    }
+
+    // Text outline strokes (`layer.strokes`) via circular dilation of glyph alpha
+    if let Some(strokes) = layer.get("strokes").and_then(Value::as_array) {
+        let inv_scale = 1.0 / scale;
+        for st in strokes {
+            let width = st
+                .get("width")
+                .and_then(|w| resolve_scalar_f32(w, lang))
+                .unwrap_or(0.0);
+            if width <= 0.1 {
+                continue;
+            }
+            let Some(col) = st
+                .get("paint")
+                .and_then(|p| p.get("value"))
+                .and_then(|v| colors.resolve_color(v, layer_opacity))
+            else {
+                continue;
+            };
+            let u = col.to_color_u8();
+            let rad = (width * scale).ceil().clamp(1.0, 24.0) as i32;
+            let pad = rad as u32;
+            let sw = render_w + pad * 2;
+            let sh = render_h + pad * 2;
+            if let Some(mut stroke_pm) = Pixmap::new(sw, sh) {
+                let mut offsets: Vec<(i32, i32)> = Vec::new();
+                let r2 = rad * rad;
+                for dy in -rad..=rad {
+                    for dx in -rad..=rad {
+                        if dx * dx + dy * dy <= r2 {
+                            offsets.push((dx, dy));
+                        }
+                    }
+                }
+                let ldata = local.data();
+                let sdata = stroke_pm.data_mut();
+                for py in 0..render_h as i32 {
+                    for px in 0..render_w as i32 {
+                        let a = ldata[((py as u32 * render_w + px as u32) * 4 + 3) as usize];
+                        if a == 0 {
+                            continue;
+                        }
+                        for &(dx, dy) in &offsets {
+                            let tx = (px + rad + dx) as u32;
+                            let ty = (py + rad + dy) as u32;
+                            let di = ((ty * sw + tx) * 4) as usize;
+                            if a > sdata[di + 3] {
+                                let eff_a = (u.alpha() as u16 * a as u16 + 127) / 255;
+                                sdata[di] = ((u.red() as u16 * eff_a + 127) / 255) as u8;
+                                sdata[di + 1] = ((u.green() as u16 * eff_a + 127) / 255) as u8;
+                                sdata[di + 2] = ((u.blue() as u16 * eff_a + 127) / 255) as u8;
+                                sdata[di + 3] = eff_a as u8;
+                            }
+                        }
+                    }
+                }
+                let stf = transform
+                    .pre_translate(-(pad as f32) * inv_scale, -(pad as f32) * inv_scale)
+                    .pre_scale(inv_scale, inv_scale);
+                pixmap.draw_pixmap(0, 0, stroke_pm.as_ref(), &PixmapPaint::default(), stf, None);
             }
         }
     }
