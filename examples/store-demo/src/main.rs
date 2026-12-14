@@ -57,6 +57,9 @@ struct NativeViewerApp {
     work: Option<ActiveWork>,
     selected_lang: String,
     selected_palette: Option<String>,
+    playing: bool,
+    anim_start: Option<Instant>,
+    last_hit_layer: Option<String>,
     dirty: bool,
     loading_work: Option<String>,
     error_banner: Option<String>,
@@ -81,6 +84,9 @@ impl NativeViewerApp {
             work: None,
             selected_lang: "es".to_string(),
             selected_palette: None,
+            playing: false,
+            anim_start: None,
+            last_hit_layer: None,
             dirty: false,
             loading_work: None,
             error_banner: None,
@@ -132,6 +138,9 @@ impl NativeViewerApp {
             texture: None,
             last_render_ms: 0.0,
         });
+        self.playing = false;
+        self.anim_start = None;
+        self.last_hit_layer = None;
         self.show_library = false;
         self.dirty = true;
     }
@@ -146,12 +155,24 @@ impl NativeViewerApp {
         let h = ((work.doc.height() as f32 / work.doc.width().max(1) as f32) * w as f32)
             .round()
             .max(1.0) as u32;
+        let time_ms = if self.playing {
+            Some(
+                self.anim_start
+                    .get_or_insert_with(Instant::now)
+                    .elapsed()
+                    .as_secs_f64()
+                    * 1000.0,
+            )
+        } else {
+            None
+        };
         let opts = RenderOptions {
             language: Some(self.selected_lang.clone()),
             palette: self.selected_palette.clone(),
             width: Some(w),
             height: Some(h),
             letterbox: false,
+            time_ms,
         };
         if let Ok(rendered) = work.doc.render(&opts) {
             work.last_render_ms = start.elapsed().as_secs_f32() * 1000.0;
@@ -346,6 +367,10 @@ impl NativeViewerApp {
 impl eframe::App for NativeViewerApp {
     fn update(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         self.poll_bg(ctx);
+        if self.playing && !self.show_library && self.work.is_some() {
+            self.dirty = true;
+            ctx.request_repaint_after(std::time::Duration::from_millis(33));
+        }
         if self.dirty {
             self.rerender_work(ctx);
         }
@@ -431,6 +456,17 @@ impl eframe::App for NativeViewerApp {
                                 }
                             }
                         });
+                    if work.doc.has_animations() {
+                        ui.separator();
+                        let label = if self.playing { "Pause" } else { "Play" };
+                        if ui.selectable_label(self.playing, label).clicked() {
+                            self.playing = !self.playing;
+                            if self.playing {
+                                self.anim_start = Some(Instant::now());
+                            }
+                            self.dirty = true;
+                        }
+                    }
                 }
             });
             ui.add_space(4.0);
@@ -449,8 +485,13 @@ impl eframe::App for NativeViewerApp {
                         self.library_items.len()
                     ));
                 } else if let Some(work) = &self.work {
+                    let hit_suffix = self
+                        .last_hit_layer
+                        .as_deref()
+                        .map(|id| format!(" · hit: {id}"))
+                        .unwrap_or_default();
                     ui.label(format!(
-                        "{} · {}×{} · {} KB · {:?} · {:.1} ms (0 WebView)",
+                        "{} · {}×{} · {} KB · {:?} · {:.1} ms (0 WebView){hit_suffix}",
                         work.title,
                         work.doc.width(),
                         work.doc.height(),
@@ -476,7 +517,7 @@ impl eframe::App for NativeViewerApp {
 }
 
 impl NativeViewerApp {
-    fn draw_viewer_canvas(&self, ui: &mut egui::Ui) {
+    fn draw_viewer_canvas(&mut self, ui: &mut egui::Ui) {
         if let Some(title) = &self.loading_work {
             ui.centered_and_justified(|ui| {
                 ui.heading(format!("Loading '{title}'..."));
@@ -501,13 +542,31 @@ impl NativeViewerApp {
         let scale = (max_w / tex_size.x).min(max_h / tex_size.y);
         let draw_size = egui::vec2(tex_size.x * scale, tex_size.y * scale);
 
+        let mut clicked_canvas: Option<(f32, f32)> = None;
         ui.centered_and_justified(|ui| {
-            ui.add(
+            let resp = ui.add(
                 egui::Image::new(tex)
                     .fit_to_exact_size(draw_size)
-                    .corner_radius(6.0),
+                    .corner_radius(6.0)
+                    .sense(egui::Sense::click()),
             );
+            if resp.clicked()
+                && let Some(pos) = resp.interact_pointer_pos()
+            {
+                let rel_x = (pos.x - resp.rect.left()) / resp.rect.width().max(1.0);
+                let rel_y = (pos.y - resp.rect.top()) / resp.rect.height().max(1.0);
+                clicked_canvas = Some((
+                    rel_x * work.doc.width() as f32,
+                    rel_y * work.doc.height() as f32,
+                ));
+            }
         });
+        if let Some((cx, cy)) = clicked_canvas {
+            self.last_hit_layer = work
+                .doc
+                .hit_test(cx, cy, true)
+                .or_else(|| work.doc.hit_test(cx, cy, false));
+        }
     }
 
     fn draw_library_grid(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {

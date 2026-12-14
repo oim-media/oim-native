@@ -7,6 +7,7 @@
 //! SVG paths, embedded/base images, and light/dark palettes directly into a straight
 //! `RGBA8` pixel buffer — with zero browser or WebView dependency.
 
+mod animate;
 mod color;
 mod effects;
 mod geometry;
@@ -14,6 +15,7 @@ mod paint;
 mod text;
 mod woff;
 
+use crate::animate::{evaluate_layer_animation, has_animations, hit_test_layers};
 use crate::color::ColorContext;
 use crate::effects::{apply_image_filters, gaussian_blur};
 use crate::geometry::{
@@ -72,6 +74,9 @@ pub struct RenderOptions {
     /// When `true` and `(width, height)` has a different aspect ratio than the canvas,
     /// letterboxes the canvas centered (`contain`) instead of stretching.
     pub letterbox: bool,
+    /// Optional animation timestamp in milliseconds. When `Some(t)`, evaluates OIM 2.0
+    /// keyframe tracks (`loop`, `load`, `enter`) at `t`; when `None`, renders the resting pose.
+    pub time_ms: Option<f64>,
 }
 
 /// Rendered straight-alpha `RGBA8` image (`width * height * 4` bytes).
@@ -172,6 +177,29 @@ impl OimDocument {
         oim::reedit_permission(&self.metadata)
     }
 
+    /// Returns `true` if any layer in the document carries animation tracks.
+    pub fn has_animations(&self) -> bool {
+        self.metadata
+            .get("layers")
+            .and_then(Value::as_array)
+            .is_some_and(|ls| has_animations(ls))
+    }
+
+    /// Hit-test a point `(x, y)` in native canvas pixel coordinates.
+    ///
+    /// When `interactive_only` is `true`, only considers layers that declare `interactions`.
+    pub fn hit_test(&self, x: f32, y: f32, interactive_only: bool) -> Option<String> {
+        let layers = self.metadata.get("layers").and_then(Value::as_array)?;
+        hit_test_layers(
+            layers,
+            x,
+            y,
+            self.canvas_width as f32,
+            self.canvas_height as f32,
+            interactive_only,
+        )
+    }
+
     /// Render the document into a straight `RGBA8` buffer.
     pub fn render(&self, options: &RenderOptions) -> Result<RenderedImage, RenderError> {
         let out_w = options.width.unwrap_or(self.canvas_width);
@@ -257,6 +285,7 @@ impl OimDocument {
                 &colors,
                 root_tf,
                 1.0,
+                options.time_ms,
             );
         }
 
@@ -283,6 +312,7 @@ impl OimDocument {
         colors: &ColorContext,
         parent_tf: Transform,
         parent_opacity: f32,
+        time_ms: Option<f64>,
     ) {
         if layer.get("visible").and_then(Value::as_bool) == Some(false) {
             return;
@@ -298,19 +328,23 @@ impl OimDocument {
             return;
         }
 
-        let opacity = parent_opacity
-            * layer
-                .get("opacity")
-                .and_then(Value::as_f64)
-                .map(|v| v as f32)
-                .unwrap_or(1.0);
+        let anim = time_ms
+            .map(|t| evaluate_layer_animation(layer, t))
+            .unwrap_or_default();
+
+        let base_opacity = layer
+            .get("opacity")
+            .and_then(Value::as_f64)
+            .map(|v| v as f32)
+            .unwrap_or(1.0);
+        let opacity = parent_opacity * anim.opacity.unwrap_or(base_opacity);
         if opacity <= 0.0 {
             return;
         }
 
         let box_val = layer.get("box");
-        let x = box_val.and_then(|b| b.get("x")).and_then(Value::as_f64).unwrap_or(0.0) as f32;
-        let y = box_val.and_then(|b| b.get("y")).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let x = box_val.and_then(|b| b.get("x")).and_then(Value::as_f64).unwrap_or(0.0) as f32 + anim.dx;
+        let y = box_val.and_then(|b| b.get("y")).and_then(Value::as_f64).unwrap_or(0.0) as f32 + anim.dy;
         let w = box_val
             .and_then(|b| b.get("width"))
             .and_then(Value::as_f64)
@@ -322,9 +356,16 @@ impl OimDocument {
         let rotation = box_val
             .and_then(|b| b.get("rotation"))
             .and_then(Value::as_f64)
-            .unwrap_or(0.0) as f32;
+            .unwrap_or(0.0) as f32
+            + anim.rotation_deg;
 
         let mut tf = parent_tf.pre_translate(x, y);
+        if (anim.scale_x - 1.0).abs() > 1e-4 || (anim.scale_y - 1.0).abs() > 1e-4 {
+            tf = tf
+                .pre_translate(w * 0.5, h * 0.5)
+                .pre_scale(anim.scale_x, anim.scale_y)
+                .pre_translate(-w * 0.5, -h * 0.5);
+        }
         if rotation.abs() > f32::EPSILON {
             tf = tf.pre_rotate_at(rotation, w * 0.5, h * 0.5);
         }
@@ -362,6 +403,7 @@ impl OimDocument {
                 h,
                 rotation,
                 opacity,
+                time_ms,
             );
             let scale = (tf.sx.hypot(tf.ky)).max(0.01);
             gaussian_blur(&mut offscreen, layer_blur_radius * scale);
@@ -392,6 +434,7 @@ impl OimDocument {
             h,
             rotation,
             opacity,
+            time_ms,
         );
     }
 
@@ -413,6 +456,7 @@ impl OimDocument {
         h: f32,
         rotation: f32,
         opacity: f32,
+        time_ms: Option<f64>,
     ) {
 
         // Mask layers (`mask: {}` or `mask: { mode: "cutout" }`) paint a window frame or punch a cutout
@@ -452,6 +496,7 @@ impl OimDocument {
                             colors,
                             group_tf,
                             opacity,
+                            time_ms,
                         );
                     }
                 }

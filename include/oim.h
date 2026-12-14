@@ -90,6 +90,33 @@ OimStatus oim_render_png(
 /** Release a buffer allocated by oim_render_png. Safe with NULL. */
 void oim_free_buffer(uint8_t* ptr, size_t len);
 
+/** Returns 1 if the document contains animation tracks, 0 otherwise. */
+int32_t oim_has_animations(const OimDoc* doc);
+
+/**
+ * Render the document at animation timestamp time_ms into a caller-allocated
+ * straight RGBA8 buffer (width * height * 4 bytes).
+ */
+OimStatus oim_render_rgba_at(
+    const OimDoc* doc,
+    const char* lang,
+    const char* palette,
+    uint32_t width,
+    uint32_t height,
+    double time_ms,
+    uint8_t* out_rgba,
+    size_t out_rgba_len
+);
+
+/**
+ * Hit-test (x, y) in native canvas pixel coordinates.
+ * Returns a newly allocated NUL-terminated layer ID (free with oim_free_string), or NULL.
+ */
+char* oim_hit_test(const OimDoc* doc, float x, float y, int32_t interactive_only);
+
+/** Release a string returned by oim_hit_test. Safe with NULL. */
+void oim_free_string(char* ptr);
+
 #ifdef __cplusplus
 }
 #endif

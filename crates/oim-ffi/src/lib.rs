@@ -219,6 +219,7 @@ pub unsafe extern "C" fn oim_render_rgba(
         width: Some(target_w),
         height: Some(target_h),
         letterbox: false,
+        time_ms: None,
     };
 
     match inner.render(&opts) {
@@ -259,6 +260,7 @@ pub unsafe extern "C" fn oim_render_png(
         width: (width > 0).then_some(width),
         height: (height > 0).then_some(height),
         letterbox: false,
+        time_ms: None,
     };
 
     match inner.render_png(&opts) {
@@ -287,5 +289,105 @@ pub unsafe extern "C" fn oim_free_buffer(ptr: *mut u8, len: usize) {
     if !ptr.is_null() && len > 0 {
         // SAFETY: `ptr` came from a shrunk `Vec<u8>` with `cap == len`.
         unsafe { drop(Vec::from_raw_parts(ptr, len, len)) };
+    }
+}
+
+/// Returns `1` if `doc` contains animation tracks, `0` otherwise.
+///
+/// # Safety
+/// `doc` must be NULL or a valid `OimDoc*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oim_has_animations(doc: *const OimDoc) -> i32 {
+    if doc.is_null() {
+        return 0;
+    }
+    // SAFETY: `doc` is valid and non-null.
+    i32::from(unsafe { (*doc).inner.has_animations() })
+}
+
+/// Render `doc` at animation timestamp `time_ms` into a caller-allocated straight `RGBA8` buffer.
+///
+/// # Safety
+/// `doc` must be a valid `OimDoc*`, and `out_rgba` must be writable for `out_rgba_len` bytes.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oim_render_rgba_at(
+    doc: *const OimDoc,
+    lang: *const c_char,
+    palette: *const c_char,
+    width: u32,
+    height: u32,
+    time_ms: f64,
+    out_rgba: *mut u8,
+    out_rgba_len: usize,
+) -> OimStatus {
+    if doc.is_null() || out_rgba.is_null() {
+        return OimStatus::ErrNullPtr;
+    }
+    // SAFETY: `doc` is valid and non-null.
+    let inner = unsafe { &(*doc).inner };
+    let target_w = if width == 0 { inner.width() } else { width };
+    let target_h = if height == 0 { inner.height() } else { height };
+    let needed = (target_w as usize)
+        .saturating_mul(target_h as usize)
+        .saturating_mul(4);
+    if out_rgba_len < needed {
+        return OimStatus::ErrBufferTooSmall;
+    }
+
+    let opts = RenderOptions {
+        // SAFETY: `opt_cstr` checks for null.
+        language: unsafe { opt_cstr(lang) },
+        palette: unsafe { opt_cstr(palette) },
+        width: Some(target_w),
+        height: Some(target_h),
+        letterbox: false,
+        time_ms: Some(time_ms),
+    };
+
+    match inner.render(&opts) {
+        Ok(img) => {
+            if img.rgba.len() > out_rgba_len {
+                return OimStatus::ErrBufferTooSmall;
+            }
+            // SAFETY: caller guarantees `out_rgba` is writable for `out_rgba_len >= img.rgba.len()`.
+            unsafe { ptr::copy_nonoverlapping(img.rgba.as_ptr(), out_rgba, img.rgba.len()) };
+            OimStatus::Ok
+        }
+        Err(e) => map_error(e),
+    }
+}
+
+/// Hit-test `(x, y)` in native canvas pixel coordinates.
+/// Returns a newly allocated NUL-terminated layer ID string (free with `oim_free_string`), or NULL if no hit.
+///
+/// # Safety
+/// `doc` must be NULL or a valid `OimDoc*`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oim_hit_test(
+    doc: *const OimDoc,
+    x: f32,
+    y: f32,
+    interactive_only: i32,
+) -> *mut c_char {
+    if doc.is_null() {
+        return ptr::null_mut();
+    }
+    // SAFETY: `doc` is valid and non-null.
+    let inner = unsafe { &(*doc).inner };
+    match inner.hit_test(x, y, interactive_only != 0) {
+        Some(id) => CString::new(id).map_or(ptr::null_mut(), CString::into_raw),
+        None => ptr::null_mut(),
+    }
+}
+
+/// Free a string previously returned by `oim_hit_test`. Safe to call with NULL.
+///
+/// # Safety
+/// `ptr` must be NULL or a pointer previously returned by `oim_hit_test`.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn oim_free_string(ptr: *mut c_char) {
+    if !ptr.is_null() {
+        // SAFETY: `ptr` came from `CString::into_raw`.
+        unsafe { drop(CString::from_raw(ptr)) };
     }
 }
