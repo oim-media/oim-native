@@ -71,6 +71,22 @@ pub fn render_text_layer(
         }
     }
 
+    // Drop cap (`text.dropCap`): split first letter from segments if enabled
+    let drop_cap_cfg = text_block
+        .get("dropCap")
+        .filter(|dc| dc.get("enabled").and_then(Value::as_bool).unwrap_or(false));
+    let mut drop_cap_letter: Option<String> = None;
+    if drop_cap_cfg.is_some() {
+        for (seg, _) in &mut segments {
+            if let Some(ch) = seg.chars().next() {
+                drop_cap_letter = Some(ch.to_string());
+                seg.drain(..ch.len_utf8());
+                break;
+            }
+        }
+        segments.retain(|(seg, _)| !seg.is_empty());
+    }
+
     let mut mark_byte_ranges: Vec<(usize, usize, String)> = Vec::new();
     let mut plain_text = String::new();
     for (seg, mk) in &segments {
@@ -118,7 +134,7 @@ pub fn render_text_layer(
                 .or_else(|| lh.as_str().and_then(|s| s.parse::<f64>().ok()))
         })
         .map(|v| v as f32)
-        .unwrap_or(1.2)
+        .unwrap_or(1.25)
         .max(0.8);
     let line_height = font_size * line_height_mult;
 
@@ -169,10 +185,58 @@ pub fn render_text_layer(
     let render_w = (layout_w * scale).ceil().max(1.0) as u32;
     let render_h = ((box_h.max(line_height * 4.0)) * scale).ceil().max(1.0) as u32;
 
+    // Render into a local premultiplied pixmap sized to the scaled box, then composite with full transform
+    let Some(mut local) = Pixmap::new(render_w, render_h) else {
+        return;
+    };
+
+    // If dropCap is active, measure the big floated first letter on the left and indent the body text
+    let mut body_offset_x: f32 = 0.0;
+    let mut dc_buffer_opt: Option<(Buffer, CosmicColor, f32)> = None;
+    if let (Some(dc), Some(letter)) = (drop_cap_cfg, drop_cap_letter.as_deref()) {
+        let dc_lines = dc.get("lines").and_then(Value::as_u64).unwrap_or(2);
+        let dc_scale = if dc_lines == 3 { 3.2_f32 } else { 2.2_f32 };
+        let dc_font_size = font_size * dc_scale;
+        let dc_line_height = dc_font_size * 0.85;
+        let dc_margin_right = dc
+            .get("marginRight")
+            .and_then(Value::as_f64)
+            .unwrap_or(8.0) as f32;
+        let dc_family = dc
+            .get("fontFamily")
+            .and_then(Value::as_str)
+            .unwrap_or(family_name);
+        let dc_col = dc
+            .get("color")
+            .and_then(|c| colors.resolve_color(c, layer_opacity))
+            .unwrap_or(fill_color);
+        let du = dc_col.to_color_u8();
+        let dc_cosmic = CosmicColor::rgba(du.red(), du.green(), du.blue(), du.alpha());
+
+        let dc_metrics = Metrics::new(dc_font_size * scale, dc_line_height * scale);
+        let mut dc_buf = Buffer::new(font_system, dc_metrics);
+        dc_buf.set_wrap(font_system, Wrap::None);
+        dc_buf.set_size(font_system, Some(render_w as f32), Some(render_h as f32));
+        let dc_attrs = Attrs::new()
+            .family(Family::Name(dc_family))
+            .weight(Weight(700))
+            .color(dc_cosmic);
+        dc_buf.set_text(font_system, letter, &dc_attrs, Shaping::Advanced);
+        dc_buf.shape_until_scroll(font_system, false);
+
+        let letter_w = dc_buf
+            .layout_runs()
+            .next()
+            .map_or(dc_font_size * scale * 0.6, |r| r.line_w);
+        body_offset_x = (letter_w + dc_margin_right * scale).min((render_w as f32) * 0.6);
+        dc_buffer_opt = Some((dc_buf, dc_cosmic, dc_line_height * scale));
+    }
+
+    let body_w = (render_w as f32 - body_offset_x).max(1.0);
     let metrics = Metrics::new(font_size * scale, line_height * scale);
     let mut buffer = Buffer::new(font_system, metrics);
     buffer.set_wrap(font_system, Wrap::WordOrGlyph);
-    buffer.set_size(font_system, Some(render_w as f32), Some(render_h as f32));
+    buffer.set_size(font_system, Some(body_w), Some(render_h as f32));
 
     let base_attrs = Attrs::new()
         .family(Family::Name(family_name))
@@ -205,10 +269,35 @@ pub fn render_text_layer(
     }
     buffer.shape_until_scroll(font_system, false);
 
-    // Render into a local premultiplied pixmap sized to the scaled box, then composite with full transform
-    let Some(mut local) = Pixmap::new(render_w, render_h) else {
-        return;
+    // Match CSS `display: flex; flex-direction: column; justify-content: center;`
+    // when the layer specifies an explicit `box.height`.
+    let has_explicit_box_h = layer
+        .get("box")
+        .and_then(|b| b.get("height"))
+        .and_then(Value::as_f64)
+        .is_some_and(|h| h > 0.0);
+    let body_content_h = buffer
+        .layout_runs()
+        .last()
+        .map_or(0.0, |r| r.line_top + r.line_height);
+    let dc_content_h = dc_buffer_opt.as_ref().map_or(0.0, |(_, _, h)| *h);
+    let total_content_h = body_content_h.max(dc_content_h);
+    let body_offset_y = if has_explicit_box_h && total_content_h > 0.0 {
+        ((box_h * scale - total_content_h) * 0.5).max(0.0)
+    } else {
+        0.0
     };
+    let offset_y_i32 = body_offset_y.round() as i32;
+
+    // Draw floated drop cap letter at (0, body_offset_y)
+    if let Some((dc_buf, dc_cosmic, _)) = dc_buffer_opt {
+        let lw = local.width() as i32;
+        let lh = local.height() as i32;
+        let data = local.data_mut();
+        dc_buf.draw(font_system, swash_cache, dc_cosmic, |x, y, w, h, color| {
+            blend_glyph_rect(data, lw, lh, x, y + offset_y_i32, w, h, color);
+        });
+    }
 
     // Draw inline mark-level highlights (`marks[key].highlight`, e.g. `{key}DARK COCOA{/key}`)
     if let Some(marks) = marks_map
@@ -230,8 +319,27 @@ pub fn render_text_layer(
             let mut hp = Paint::default();
             hp.set_color(hl_col);
             hp.anti_alias = true;
-            let is_marker = hl.get("style").and_then(Value::as_str) == Some("marker");
-            let pad_x = font_size * scale * 0.14;
+            let hl_style = hl.get("style").and_then(Value::as_str).unwrap_or("marker");
+            let is_underline_thick = hl_style == "underline-thick";
+            let pad_x = hl
+                .get("paddingX")
+                .and_then(Value::as_f64)
+                .unwrap_or(4.0) as f32
+                * scale;
+            let pad_y = hl
+                .get("paddingY")
+                .and_then(Value::as_f64)
+                .unwrap_or(2.0) as f32
+                * scale;
+            let border_radius = match hl_style {
+                "pill" => 9999.0,
+                "box" => 0.0,
+                _ => hl
+                    .get("borderRadius")
+                    .and_then(Value::as_f64)
+                    .unwrap_or(3.0) as f32
+                    * scale,
+            };
             for run in buffer.layout_runs() {
                 let mut x0 = f32::INFINITY;
                 let mut x1 = f32::NEG_INFINITY;
@@ -242,36 +350,23 @@ pub fn render_text_layer(
                     }
                 }
                 if x1 > x0 {
-                    let top = if is_marker {
-                        run.line_top + run.line_height * 0.45
+                    let (top, height) = if is_underline_thick {
+                        let h = font_size * scale * 0.4;
+                        (body_offset_y + run.line_top + run.line_height - h, h)
                     } else {
-                        run.line_top
+                        ((body_offset_y + run.line_top - pad_y).max(0.0), run.line_height + pad_y * 2.0)
                     };
-                    let height = if is_marker {
-                        run.line_height * 0.52
-                    } else {
-                        run.line_height
-                    };
-                    if let Some(rect) = Rect::from_xywh(
-                        (x0 - pad_x).max(0.0),
-                        top,
-                        (x1 - x0) + pad_x * 2.0,
-                        height,
-                    ) {
-                        local.fill_path(
-                            &PathBuilder::from_rect(rect),
-                            &hp,
-                            FillRule::Winding,
-                            Transform::identity(),
-                            None,
-                        );
+                    let rx = (body_offset_x + x0 - pad_x).max(0.0);
+                    let rw = (x1 - x0) + pad_x * 2.0;
+                    if let Some(path) = rounded_rect_path(rx, top, rw, height, border_radius) {
+                        local.fill_path(&path, &hp, FillRule::Winding, Transform::identity(), None);
                     }
                 }
             }
         }
     }
 
-    // Draw text-level highlight (`box` / `marker`) behind glyphs if enabled
+    // Draw text-level highlight (`box` / `marker` / `pill` / `underline-thick`) behind glyphs if enabled
     if let Some(hl) = text_block.get("highlight")
         && hl.get("enabled").and_then(Value::as_bool).unwrap_or(true)
         && let Some(cval) = hl.get("color")
@@ -280,27 +375,16 @@ pub fn render_text_layer(
         let mut hp = tiny_skia::Paint::default();
         hp.set_color(hl_col);
         hp.anti_alias = true;
-        let is_marker = hl.get("style").and_then(Value::as_str) == Some("marker");
+        let hl_style = hl.get("style").and_then(Value::as_str).unwrap_or("box");
+        let is_underline_thick = hl_style == "underline-thick";
         for run in buffer.layout_runs() {
-            let pad_x = font_size * scale * 0.18;
-            let top = if is_marker {
-                run.line_top + run.line_height * 0.45
+            let (top, height) = if is_underline_thick {
+                let h = font_size * scale * 0.4;
+                (body_offset_y + run.line_top + run.line_height - h, h)
             } else {
-                run.line_top
+                (body_offset_y + run.line_top, run.line_height)
             };
-            let height = if is_marker {
-                run.line_height * 0.52
-            } else {
-                run.line_height
-            };
-            let (hx, hw) = if is_marker {
-                let x0 = run.glyphs.first().map_or(0.0, |g| g.x);
-                let x1 = run.glyphs.last().map_or(0.0, |g| g.x + g.w);
-                ((x0 - pad_x).max(0.0), (x1 - x0) + pad_x * 2.0)
-            } else {
-                // "box" style spans the full text container width
-                (0.0, render_w as f32)
-            };
+            let (hx, hw) = (0.0, render_w as f32);
             if hw > 0.0
                 && let Some(rect) = Rect::from_xywh(hx, top, hw, height)
             {
@@ -318,19 +402,19 @@ pub fn render_text_layer(
         dp.set_color(fill_color);
         let thick = (font_size * scale * 0.08).max(1.5);
         for run in buffer.layout_runs() {
-            let x0 = run.glyphs.first().map_or(0.0, |g| g.x);
-            let x1 = run.glyphs.last().map_or(0.0, |g| g.x + g.w);
+            let x0 = body_offset_x + run.glyphs.first().map_or(0.0, |g| g.x);
+            let x1 = body_offset_x + run.glyphs.last().map_or(0.0, |g| g.x + g.w);
             if x1 <= x0 {
                 continue;
             }
             if dec.contains("underline") {
-                let y = run.line_y + font_size * scale * 0.12;
+                let y = body_offset_y + run.line_y + font_size * scale * 0.12;
                 if let Some(rect) = Rect::from_xywh(x0, y, x1 - x0, thick) {
                     local.fill_path(&PathBuilder::from_rect(rect), &dp, FillRule::Winding, Transform::identity(), None);
                 }
             }
             if dec.contains("line-through") {
-                let y = run.line_y - font_size * scale * 0.3;
+                let y = body_offset_y + run.line_y - font_size * scale * 0.3;
                 if let Some(rect) = Rect::from_xywh(x0, y, x1 - x0, thick) {
                     local.fill_path(&PathBuilder::from_rect(rect), &dp, FillRule::Winding, Transform::identity(), None);
                 }
@@ -340,39 +424,10 @@ pub fn render_text_layer(
     let lw = local.width() as i32;
     let lh = local.height() as i32;
     let data = local.data_mut();
+    let offset_x_i32 = body_offset_x.round() as i32;
 
     buffer.draw(font_system, swash_cache, cosmic_color, |x, y, w, h, color| {
-        let a = color.a();
-        if a == 0 || w == 0 || h == 0 {
-            return;
-        }
-        let sr = color.r() as u32;
-        let sg = color.g() as u32;
-        let sb = color.b() as u32;
-        let sa = a as u32;
-
-        for dy in 0..h as i32 {
-            let py = y + dy;
-            if py < 0 || py >= lh {
-                continue;
-            }
-            for dx in 0..w as i32 {
-                let px = x + dx;
-                if px < 0 || px >= lw {
-                    continue;
-                }
-                let idx = ((py * lw + px) * 4) as usize;
-                // Source premultiplied
-                let sp_r = (sr * sa + 127) / 255;
-                let sp_g = (sg * sa + 127) / 255;
-                let sp_b = (sb * sa + 127) / 255;
-                let inv_a = 255 - sa;
-                data[idx] = (sp_r + (data[idx] as u32 * inv_a + 127) / 255).min(255) as u8;
-                data[idx + 1] = (sp_g + (data[idx + 1] as u32 * inv_a + 127) / 255).min(255) as u8;
-                data[idx + 2] = (sp_b + (data[idx + 2] as u32 * inv_a + 127) / 255).min(255) as u8;
-                data[idx + 3] = (sa + (data[idx + 3] as u32 * inv_a + 127) / 255).min(255) as u8;
-            }
-        }
+        blend_glyph_rect(data, lw, lh, x + offset_x_i32, y + offset_y_i32, w, h, color);
     });
 
     // If text uses a gradient fill, apply gradient across the actual rendered text height (matching CSS background-clip: text)
@@ -605,6 +660,79 @@ pub fn render_text_layer(
     let tf = transform.pre_scale(inv_scale, inv_scale);
     let paint = PixmapPaint::default();
     pixmap.draw_pixmap(0, 0, local.as_ref(), &paint, tf, None);
+}
+
+#[allow(clippy::too_many_arguments)]
+fn blend_glyph_rect(
+    data: &mut [u8],
+    lw: i32,
+    lh: i32,
+    x: i32,
+    y: i32,
+    w: u32,
+    h: u32,
+    color: CosmicColor,
+) {
+    let a = color.a();
+    if a == 0 || w == 0 || h == 0 {
+        return;
+    }
+    let sr = color.r() as u32;
+    let sg = color.g() as u32;
+    let sb = color.b() as u32;
+    let sa = a as u32;
+
+    for dy in 0..h as i32 {
+        let py = y + dy;
+        if py < 0 || py >= lh {
+            continue;
+        }
+        for dx in 0..w as i32 {
+            let px = x + dx;
+            if px < 0 || px >= lw {
+                continue;
+            }
+            let idx = ((py * lw + px) * 4) as usize;
+            let sp_r = (sr * sa + 127) / 255;
+            let sp_g = (sg * sa + 127) / 255;
+            let sp_b = (sb * sa + 127) / 255;
+            let inv_a = 255 - sa;
+            data[idx] = (sp_r + (data[idx] as u32 * inv_a + 127) / 255).min(255) as u8;
+            data[idx + 1] = (sp_g + (data[idx + 1] as u32 * inv_a + 127) / 255).min(255) as u8;
+            data[idx + 2] = (sp_b + (data[idx + 2] as u32 * inv_a + 127) / 255).min(255) as u8;
+            data[idx + 3] = (sa + (data[idx + 3] as u32 * inv_a + 127) / 255).min(255) as u8;
+        }
+    }
+}
+
+fn rounded_rect_path(x: f32, y: f32, w: f32, h: f32, r: f32) -> Option<tiny_skia::Path> {
+    if w <= 0.0 || h <= 0.0 {
+        return None;
+    }
+    let rad = r.min(w * 0.5).min(h * 0.5).max(0.0);
+    if rad <= 0.5 {
+        return Rect::from_xywh(x, y, w, h).map(PathBuilder::from_rect);
+    }
+    let k = 0.552_284_8 * rad;
+    let mut pb = PathBuilder::new();
+    pb.move_to(x + rad, y);
+    pb.line_to(x + w - rad, y);
+    pb.cubic_to(x + w - rad + k, y, x + w, y + rad - k, x + w, y + rad);
+    pb.line_to(x + w, y + h - rad);
+    pb.cubic_to(
+        x + w,
+        y + h - rad + k,
+        x + w - rad + k,
+        y + h,
+        x + w - rad,
+        y + h,
+    );
+    pb.line_to(x + rad, y + h);
+    pb.cubic_to(x + rad - k, y + h, x, y + h - rad + k, x, y + h - rad);
+    pb.line_to(x, y + rad);
+    pb.cubic_to(x, y + rad - k, x + rad - k, y, x + rad, y);
+    pb.close();
+    pb.finish()
 }
 
 fn parse_marked_segments(

@@ -8,14 +8,17 @@
 //! `RGBA8` pixel buffer — with zero browser or WebView dependency.
 
 mod animate;
+mod artistic;
 mod color;
 mod effects;
+mod generative;
 mod geometry;
 mod paint;
 mod text;
 mod woff;
 
 use crate::animate::{evaluate_layer_animation, has_animations, hit_test_layers};
+use crate::artistic::{build_svg_fontdb, render_artistic_text_layer};
 use crate::color::ColorContext;
 use crate::effects::{apply_image_filters, gaussian_blur};
 use crate::geometry::{
@@ -29,6 +32,7 @@ use crate::text::{build_font_system, render_text_layer};
 use cosmic_text::SwashCache;
 use serde_json::Value;
 use std::fmt;
+use std::sync::Arc;
 use std::time::SystemTime;
 use tiny_skia::{FillRule, PathBuilder, Pixmap, Rect, Transform};
 
@@ -274,12 +278,14 @@ impl OimDocument {
 
         let mut font_system = build_font_system(&self.metadata);
         let mut swash_cache = SwashCache::new();
+        let mut svg_fontdb: Option<Arc<resvg::usvg::fontdb::Database>> = None;
 
         for layer in layers {
             self.render_layer(
                 &mut pixmap,
                 &mut font_system,
                 &mut swash_cache,
+                &mut svg_fontdb,
                 layer,
                 &active_lang,
                 &colors,
@@ -307,6 +313,7 @@ impl OimDocument {
         pixmap: &mut Pixmap,
         font_system: &mut cosmic_text::FontSystem,
         swash_cache: &mut SwashCache,
+        svg_fontdb: &mut Option<Arc<resvg::usvg::fontdb::Database>>,
         layer: &Value,
         lang: &str,
         colors: &ColorContext,
@@ -391,6 +398,7 @@ impl OimDocument {
                 &mut offscreen,
                 font_system,
                 swash_cache,
+                svg_fontdb,
                 layer,
                 layer_type,
                 lang,
@@ -422,6 +430,7 @@ impl OimDocument {
             pixmap,
             font_system,
             swash_cache,
+            svg_fontdb,
             layer,
             layer_type,
             lang,
@@ -444,6 +453,7 @@ impl OimDocument {
         pixmap: &mut Pixmap,
         font_system: &mut cosmic_text::FontSystem,
         swash_cache: &mut SwashCache,
+        svg_fontdb: &mut Option<Arc<resvg::usvg::fontdb::Database>>,
         layer: &Value,
         layer_type: &str,
         lang: &str,
@@ -491,6 +501,7 @@ impl OimDocument {
                             pixmap,
                             font_system,
                             swash_cache,
+                            svg_fontdb,
                             child,
                             lang,
                             colors,
@@ -571,18 +582,23 @@ impl OimDocument {
                 }
             }
             "text" => {
-                render_text_layer(
-                    pixmap,
-                    font_system,
-                    swash_cache,
-                    layer,
-                    lang,
-                    colors,
-                    w,
-                    h,
-                    tf,
-                    opacity,
-                );
+                if layer.get("text").and_then(|t| t.get("artistic")).is_some() {
+                    let db = svg_fontdb.get_or_insert_with(|| build_svg_fontdb(&self.metadata));
+                    render_artistic_text_layer(pixmap, db, layer, lang, colors, w, h, tf, opacity);
+                } else {
+                    render_text_layer(
+                        pixmap,
+                        font_system,
+                        swash_cache,
+                        layer,
+                        lang,
+                        colors,
+                        w,
+                        h,
+                        tf,
+                        opacity,
+                    );
+                }
             }
             _ => {}
         }

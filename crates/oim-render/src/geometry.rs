@@ -3,6 +3,7 @@
 
 use crate::color::{ColorContext, parse_css_color};
 use crate::effects::{apply_image_filters, gaussian_blur};
+use crate::generative::{paint_generative_fill, paint_pattern_fill};
 use crate::paint::{
     build_paint, decode_data_uri_pixmap, draw_fitted_pixmap_ex, parse_blend_mode, resolve_resource,
 };
@@ -625,6 +626,13 @@ pub fn paint_shape(
                         shadow_pm.fill_path(path, &sp, FillRule::Winding, stf, None);
                         // CSS box-shadow blur radius = 2 * sigma
                         gaussian_blur(&mut shadow_pm, (blur * 0.5) * scale);
+                        // CSS box-shadow does not paint inside the element's own border box
+                        let clear_paint = Paint {
+                            blend_mode: BlendMode::DestinationOut,
+                            anti_alias: true,
+                            ..Paint::default()
+                        };
+                        shadow_pm.fill_path(path, &clear_paint, FillRule::Winding, transform, None);
                         pixmap.draw_pixmap(
                             0,
                             0,
@@ -689,6 +697,16 @@ pub fn paint_shape(
                             mask.as_ref(),
                         );
                     }
+                }
+            } else if fill.get("kind").and_then(Value::as_str) == Some("pattern") {
+                if let Some(pat) = fill.get("pattern") {
+                    let op = fill.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                    paint_pattern_fill(pixmap, path, pat, colors, transform, op * layer_opacity, blend);
+                }
+            } else if fill.get("kind").and_then(Value::as_str) == Some("generative") {
+                if let Some(gen_cfg) = fill.get("generative") {
+                    let op = fill.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                    paint_generative_fill(pixmap, path, gen_cfg, colors, w, h, transform, op * layer_opacity, blend);
                 }
             } else if let Some(mut paint) = build_paint(fill, colors, w, h, layer_opacity) {
                 paint.blend_mode = blend;
