@@ -1,0 +1,39 @@
+{
+  "name": "com.oim.native",
+  "version": "0.2.6",
+  "displayName": "OIM Native (Object Interactive Media)",
+  "description": "Render signed, multilingual, animated .oim.png images directly to Unity Texture2D / RawImage with zero WebView. One file for every language and theme.",
+  "unity": "2021.3",
+  "keywords": [
+    "oim",
+    "image",
+    "multilingual",
+    "localization",
+    "i18n",
+    "native",
+    "png",
+    "texture",
+    "ui"
+  ],
+  "category": "Graphics",
+  "license": "Apache-2.0",
+  "licensesUrl": "https://github.com/oim-media/oim-native/blob/main/LICENSE",
+  "documentationUrl": "https://oim.media/docs/players/native",
+  "changelogUrl": "https://github.com/oim-media/oim-native/releases",
+  "author": {
+    "name": "Xue Studios LLC",
+    "email": "devs@oim.media",
+    "url": "https://oim.media"
+  },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/oim-media/oim-native.git"
+  },
+  "samples": [
+    {
+      "displayName": "Basic OIM Banner Demo",
+      "description": "Loads a multilingual .oim.png from StreamingAssets and switches languages at runtime.",
+      "path": "Samples~/BasicDemo"
+    }
+  ]
+}
