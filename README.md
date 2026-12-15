@@ -40,7 +40,7 @@ Built for native desktop launchers, storefronts, game engines, and tools in **Ru
 | **Rust** | [`oim-render`](crates/oim-render) | `cargo add oim-render` (built on [`oim-media`](https://crates.io/crates/oim-media), `tiny-skia`, `cosmic-text`, `resvg`) |
 | **C# / .NET** | [`OimMedia.Native`](bindings/dotnet/Oim.Native) | `dotnet add package OimMedia.Native` (`netstandard2.0` + `net8.0`, bundles `oim.dll` / `.so` / `.dylib`) |
 | **Unity (UPM)** | [`com.oim.native`](bindings/unity) | Add via Git URL: `https://github.com/oim-media/oim-native.git?path=/bindings/unity` (`OimRawImage` + `Texture2D`) |
-| **Godot 4 (.NET)** | [`addons/oim_native`](bindings/godot) | `dotnet add package OimMedia.Native` + copy `bindings/godot/addons/oim_native` (`OimTextureRect` + `ImageTexture`) |
+| **Godot 4 (.NET)** | [`oim-media/oim-godot`](https://github.com/oim-media/oim-godot) | `dotnet add package OimMedia.Native` + Godot Asset Library addon (`OimTextureRect` & `OimSprite2D`) |
 | **Python** | [`oim-render`](bindings/python) | `pip install oim-render` (prebuilt wheels for Windows/Linux/macOS, Pillow & NumPy helpers) |
 | **C / C++ / Swift** | [`liboim`](crates/oim-ffi) + [`include/oim.h`](include/oim.h) | Prebuilt `oim.dll`, `liboim.so`, `liboim.dylib` + `CMakeLists.txt` in [GitHub Releases](https://github.com/oim-media/oim-native/releases) |
 
