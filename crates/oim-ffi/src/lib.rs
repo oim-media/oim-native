@@ -206,9 +206,13 @@ pub unsafe extern "C" fn oim_render_rgba(
     let inner = unsafe { &(*doc).inner };
     let target_w = if width == 0 { inner.width() } else { width };
     let target_h = if height == 0 { inner.height() } else { height };
-    let needed = (target_w as usize)
-        .saturating_mul(target_h as usize)
-        .saturating_mul(4);
+    let Some(needed) = (target_w as usize)
+        .checked_mul(target_h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|&n| n <= isize::MAX as usize)
+    else {
+        return OimStatus::ErrInvalidCanvas;
+    };
     if out_rgba_len < needed {
         return OimStatus::ErrBufferTooSmall;
     }
@@ -260,11 +264,14 @@ pub unsafe extern "C" fn oim_render_png(
     };
 
     match inner.render_png(&opts) {
-        Ok(mut png_bytes) => {
-            png_bytes.shrink_to_fit();
-            let len = png_bytes.len();
-            let ptr = png_bytes.as_mut_ptr();
-            std::mem::forget(png_bytes);
+        Ok(png_bytes) => {
+            let boxed = png_bytes.into_boxed_slice();
+            let len = boxed.len();
+            let ptr = if len == 0 {
+                ptr::null_mut()
+            } else {
+                Box::into_raw(boxed) as *mut u8
+            };
             // SAFETY: `out_ptr` and `out_len` are valid non-null pointers.
             unsafe {
                 *out_ptr = ptr;
@@ -283,8 +290,8 @@ pub unsafe extern "C" fn oim_render_png(
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn oim_free_buffer(ptr: *mut u8, len: usize) {
     if !ptr.is_null() && len > 0 {
-        // SAFETY: `ptr` came from a shrunk `Vec<u8>` with `cap == len`.
-        unsafe { drop(Vec::from_raw_parts(ptr, len, len)) };
+        // SAFETY: `ptr` came from `Box::into_raw` on a `Box<[u8]>` of length `len`.
+        unsafe { drop(Box::from_raw(ptr::slice_from_raw_parts_mut(ptr, len))) };
     }
 }
 
@@ -323,9 +330,13 @@ pub unsafe extern "C" fn oim_render_rgba_at(
     let inner = unsafe { &(*doc).inner };
     let target_w = if width == 0 { inner.width() } else { width };
     let target_h = if height == 0 { inner.height() } else { height };
-    let needed = (target_w as usize)
-        .saturating_mul(target_h as usize)
-        .saturating_mul(4);
+    let Some(needed) = (target_w as usize)
+        .checked_mul(target_h as usize)
+        .and_then(|n| n.checked_mul(4))
+        .filter(|&n| n <= isize::MAX as usize)
+    else {
+        return OimStatus::ErrInvalidCanvas;
+    };
     if out_rgba_len < needed {
         return OimStatus::ErrBufferTooSmall;
     }

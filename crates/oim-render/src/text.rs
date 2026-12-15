@@ -236,9 +236,9 @@ pub fn render_text_layer(
     let rgba8 = fill_color.to_color_u8();
     let cosmic_color = CosmicColor::rgba(rgba8.red(), rgba8.green(), rgba8.blue(), rgba8.alpha());
 
-    // Render at scaled font metrics into a local pixmap & composite
-    let render_w = (layout_w * scale).ceil().max(1.0) as u32;
-    let render_h = ((box_h.max(line_height * 4.0)) * scale).ceil().max(1.0) as u32;
+    // Render at scaled font metrics into a local pixmap & composite (clamped to prevent OOM)
+    let render_w = ((layout_w * scale).ceil().clamp(1.0, 4096.0)) as u32;
+    let render_h = (((box_h.max(line_height * 4.0)) * scale).ceil().clamp(1.0, 4096.0)) as u32;
 
     // Render into a local premultiplied pixmap sized to the scaled box, then composite with full transform
     let Some(mut local) = Pixmap::new(render_w, render_h) else {

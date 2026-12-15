@@ -276,8 +276,8 @@ pub fn render_svg_paths(
     if let Ok(tree) = resvg::usvg::Tree::from_str(&svg, &opt) {
         // Clip SVG to its viewport (matching browser `<svg overflow="hidden">`)
         let scale = (transform.sx.hypot(transform.ky)).max(0.01);
-        let pw = (w * scale).ceil().max(1.0) as u32;
-        let ph = (h * scale).ceil().max(1.0) as u32;
+        let pw = ((w * scale).ceil().clamp(1.0, 4096.0)) as u32;
+        let ph = ((h * scale).ceil().clamp(1.0, 4096.0)) as u32;
         if let Some(mut local) = Pixmap::new(pw, ph) {
             let mut pmut = local.as_mut();
             resvg::render(&tree, Transform::from_scale(scale, scale), &mut pmut);

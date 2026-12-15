@@ -29,11 +29,28 @@ pub fn parse_blend_mode(blend: Option<&str>) -> BlendMode {
     }
 }
 
+const MAX_IMAGE_DIM: u32 = 8192;
+const MAX_IMAGE_BYTES: usize = 64 * 1024 * 1024;
+
 /// Decode raw PNG bytes into a premultiplied `tiny_skia::Pixmap`.
 pub fn decode_png_pixmap(bytes: &[u8]) -> Option<Pixmap> {
-    let mut decoder = png::Decoder::new(Cursor::new(bytes));
+    let mut decoder = png::Decoder::new_with_limits(
+        Cursor::new(bytes),
+        png::Limits {
+            bytes: MAX_IMAGE_BYTES,
+        },
+    );
     decoder.set_transformations(png::Transformations::EXPAND | png::Transformations::STRIP_16);
     let mut reader = decoder.read_info().ok()?;
+    let header_info = reader.info();
+    if header_info.width == 0
+        || header_info.height == 0
+        || header_info.width > MAX_IMAGE_DIM
+        || header_info.height > MAX_IMAGE_DIM
+        || reader.output_buffer_size() > MAX_IMAGE_BYTES
+    {
+        return None;
+    }
     let mut buf = vec![0u8; reader.output_buffer_size()];
     let info = reader.next_frame(&mut buf).ok()?;
     let raw = &buf[..info.buffer_size()];
@@ -194,7 +211,15 @@ pub fn decode_any_image_pixmap(bytes: &[u8]) -> Option<Pixmap> {
     if bytes.len() >= 8 && &bytes[0..8] == b"\x89PNG\r\n\x1a\n" {
         return decode_png_pixmap(bytes);
     }
-    let dyn_img = image::load_from_memory(bytes).ok()?;
+    let mut reader = image::ImageReader::new(Cursor::new(bytes))
+        .with_guessed_format()
+        .ok()?;
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DIM);
+    limits.max_image_height = Some(MAX_IMAGE_DIM);
+    limits.max_alloc = Some(MAX_IMAGE_BYTES as u64);
+    reader.limits(limits);
+    let dyn_img = reader.decode().ok()?;
     let rgba = dyn_img.to_rgba8();
     let (w, h) = rgba.dimensions();
     let mut pixmap = Pixmap::new(w, h)?;

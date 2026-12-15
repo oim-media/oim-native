@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import ctypes
+import threading
 from dataclasses import dataclass
 from enum import IntEnum
 from pathlib import Path
@@ -76,6 +77,7 @@ class OimDocument:
 
     def __init__(self, handle: int) -> None:
         self._lib = load_lib()
+        self._lock = threading.RLock()
         self._handle: Optional[int] = handle
         self._width: int = int(self._lib.oim_width(handle))
         self._height: int = int(self._lib.oim_height(handle))
@@ -149,23 +151,26 @@ class OimDocument:
         height: int = 0,
     ) -> RenderedImage:
         """Render the document into a straight-alpha RGBA8 :class:`RenderedImage`."""
-        handle = self._require_handle()
-        w = width if width > 0 else self._width
-        h = height if height > 0 else self._height
-        nbytes = w * h * 4
-        out = (ctypes.c_uint8 * nbytes)()
-        st = self._lib.oim_render_rgba(
-            handle,
-            _encode_opt(lang),
-            _encode_opt(palette),
-            w,
-            h,
-            out,
-            nbytes,
-        )
-        if st != OimStatus.OK:
-            raise OimError(st, "oim_render_rgba")
-        return RenderedImage(width=w, height=h, rgba=bytes(out))
+        with self._lock:
+            handle = self._require_handle()
+            w = width if width > 0 else self._width
+            h = height if height > 0 else self._height
+            if not (1 <= w <= 8192 and 1 <= h <= 8192):
+                raise OimError(OimStatus.ERR_INVALID_CANVAS, "oim_render_rgba")
+            nbytes = w * h * 4
+            out = (ctypes.c_uint8 * nbytes)()
+            st = self._lib.oim_render_rgba(
+                handle,
+                _encode_opt(lang),
+                _encode_opt(palette),
+                w,
+                h,
+                out,
+                nbytes,
+            )
+            if st != OimStatus.OK:
+                raise OimError(st, "oim_render_rgba")
+            return RenderedImage(width=w, height=h, rgba=bytes(out))
 
     def render_rgba_at(
         self,
@@ -176,24 +181,27 @@ class OimDocument:
         height: int = 0,
     ) -> RenderedImage:
         """Render the document at animation timestamp ``time_ms`` into RGBA8."""
-        handle = self._require_handle()
-        w = width if width > 0 else self._width
-        h = height if height > 0 else self._height
-        nbytes = w * h * 4
-        out = (ctypes.c_uint8 * nbytes)()
-        st = self._lib.oim_render_rgba_at(
-            handle,
-            _encode_opt(lang),
-            _encode_opt(palette),
-            w,
-            h,
-            float(time_ms),
-            out,
-            nbytes,
-        )
-        if st != OimStatus.OK:
-            raise OimError(st, "oim_render_rgba_at")
-        return RenderedImage(width=w, height=h, rgba=bytes(out))
+        with self._lock:
+            handle = self._require_handle()
+            w = width if width > 0 else self._width
+            h = height if height > 0 else self._height
+            if not (1 <= w <= 8192 and 1 <= h <= 8192):
+                raise OimError(OimStatus.ERR_INVALID_CANVAS, "oim_render_rgba_at")
+            nbytes = w * h * 4
+            out = (ctypes.c_uint8 * nbytes)()
+            st = self._lib.oim_render_rgba_at(
+                handle,
+                _encode_opt(lang),
+                _encode_opt(palette),
+                w,
+                h,
+                float(time_ms),
+                out,
+                nbytes,
+            )
+            if st != OimStatus.OK:
+                raise OimError(st, "oim_render_rgba_at")
+            return RenderedImage(width=w, height=h, rgba=bytes(out))
 
     def render_png(
         self,
@@ -203,42 +211,46 @@ class OimDocument:
         height: int = 0,
     ) -> bytes:
         """Render the document directly to encoded PNG bytes."""
-        handle = self._require_handle()
-        out_ptr = ctypes.c_void_p(0)
-        out_len = ctypes.c_size_t(0)
-        st = self._lib.oim_render_png(
-            handle,
-            _encode_opt(lang),
-            _encode_opt(palette),
-            width,
-            height,
-            ctypes.byref(out_ptr),
-            ctypes.byref(out_len),
-        )
-        if st != OimStatus.OK or not out_ptr.value:
-            raise OimError(st, "oim_render_png")
-        try:
-            return ctypes.string_at(out_ptr.value, out_len.value)
-        finally:
-            self._lib.oim_free_buffer(out_ptr, out_len)
+        with self._lock:
+            handle = self._require_handle()
+            out_ptr = ctypes.c_void_p(0)
+            out_len = ctypes.c_size_t(0)
+            st = self._lib.oim_render_png(
+                handle,
+                _encode_opt(lang),
+                _encode_opt(palette),
+                width,
+                height,
+                ctypes.byref(out_ptr),
+                ctypes.byref(out_len),
+            )
+            if st != OimStatus.OK or not out_ptr.value:
+                raise OimError(st, "oim_render_png")
+            try:
+                return ctypes.string_at(out_ptr.value, out_len.value)
+            finally:
+                self._lib.oim_free_buffer(out_ptr, out_len)
 
     def hit_test(self, x: float, y: float, interactive_only: bool = True) -> Optional[str]:
         """Hit-test canvas coordinates ``(x, y)`` and return the topmost matching layer ID."""
-        handle = self._require_handle()
-        ptr = self._lib.oim_hit_test(handle, float(x), float(y), 1 if interactive_only else 0)
-        if not ptr:
-            return None
-        try:
-            raw = ctypes.cast(ptr, ctypes.c_char_p).value
-            return raw.decode("utf-8") if raw is not None else None
-        finally:
-            self._lib.oim_free_string(ptr)
+        with self._lock:
+            handle = self._require_handle()
+            ptr = self._lib.oim_hit_test(handle, float(x), float(y), 1 if interactive_only else 0)
+            if not ptr:
+                return None
+            try:
+                raw = ctypes.cast(ptr, ctypes.c_char_p).value
+                return raw.decode("utf-8") if raw is not None else None
+            finally:
+                self._lib.oim_free_string(ptr)
 
     def close(self) -> None:
         """Release the native OimDoc handle."""
-        if self._handle is not None:
-            self._lib.oim_free(self._handle)
+        with self._lock:
+            handle = self._handle
             self._handle = None
+            if handle is not None:
+                self._lib.oim_free(handle)
 
     def __enter__(self) -> "OimDocument":
         return self

@@ -754,13 +754,22 @@ impl OimDocument {
 
 fn extract_canvas_size(meta: &Value, base: Option<&Pixmap>) -> Option<(u32, u32)> {
     if let Some(canvas) = meta.get("canvas") {
-        let w = canvas.get("width").and_then(Value::as_u64).unwrap_or(0) as u32;
-        let h = canvas.get("height").and_then(Value::as_u64).unwrap_or(0) as u32;
-        if w > 0 && h > 0 {
+        let w = canvas
+            .get("width")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        let h = canvas
+            .get("height")
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+            .unwrap_or(0);
+        if w > 0 && h > 0 && w <= 8192 && h <= 8192 {
             return Some((w, h));
         }
     }
     base.map(|pm| (pm.width(), pm.height()))
+        .filter(|&(w, h)| w > 0 && h > 0 && w <= 8192 && h <= 8192)
 }
 
 fn extract_languages(meta: &Value) -> Vec<String> {

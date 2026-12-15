@@ -25,7 +25,7 @@ pub fn decode_font_to_sfnt(data: &[u8]) -> Option<Vec<u8>> {
     let total_sfnt_size = u32::from_be_bytes([data[16], data[17], data[18], data[19]]) as usize;
 
     let dir_end = 44usize.checked_add(num_tables.checked_mul(20)?)?;
-    if dir_end > data.len() || total_sfnt_size > 32 * 1024 * 1024 {
+    if num_tables == 0 || num_tables > 256 || dir_end > data.len() || total_sfnt_size > 32 * 1024 * 1024 {
         return None;
     }
 
@@ -60,16 +60,22 @@ pub fn decode_font_to_sfnt(data: &[u8]) -> Option<Vec<u8>> {
         let orig_checksum = &entry[16..20];
 
         let end = offset.checked_add(comp_len)?;
-        if end > data.len() || orig_len > 16 * 1024 * 1024 {
+        if end > data.len()
+            || orig_len > 16 * 1024 * 1024
+            || out.len().checked_add(orig_len)? > 32 * 1024 * 1024
+        {
             return None;
         }
         let table_src = &data[offset..end];
         let sfnt_offset = out.len() as u32;
 
         if comp_len < orig_len {
-            let mut decoder = ZlibDecoder::new(table_src);
-            let mut decompressed = Vec::with_capacity(orig_len);
-            decoder.read_to_end(&mut decompressed).ok()?;
+            let decoder = ZlibDecoder::new(table_src);
+            let mut decompressed = Vec::with_capacity(orig_len.min(1024 * 1024));
+            decoder
+                .take((orig_len as u64).saturating_add(1))
+                .read_to_end(&mut decompressed)
+                .ok()?;
             if decompressed.len() != orig_len {
                 return None;
             }

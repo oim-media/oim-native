@@ -6,6 +6,9 @@ using System.Collections.Generic;
 using System.IO;
 using System.Runtime.InteropServices;
 using System.Text;
+using Microsoft.Win32.SafeHandles;
+
+[assembly: DefaultDllImportSearchPaths(DllImportSearchPath.SafeDirectories)]
 
 namespace Oim.Native
 {
@@ -55,7 +58,7 @@ namespace Oim.Native
     /// </summary>
     public sealed class OimDocument : IDisposable
     {
-        private IntPtr _handle;
+        private readonly SafeOimHandle _handle;
 
         /// <summary>Native canvas width in pixels.</summary>
         public uint Width { get; }
@@ -69,18 +72,18 @@ namespace Oim.Native
         /// <summary>Returns <c>true</c> if any layer in the document declares animation tracks.</summary>
         public bool HasAnimations { get; }
 
-        private OimDocument(IntPtr handle)
+        private OimDocument(IntPtr rawHandle)
         {
-            _handle = handle;
-            Width = NativeMethods.oim_width(handle);
-            Height = NativeMethods.oim_height(handle);
-            HasAnimations = NativeMethods.oim_has_animations(handle) != 0;
+            _handle = new SafeOimHandle(rawHandle);
+            Width = NativeMethods.oim_width(_handle);
+            Height = NativeMethods.oim_height(_handle);
+            HasAnimations = NativeMethods.oim_has_animations(_handle) != 0;
 
-            var count = NativeMethods.oim_language_count(handle).ToUInt64();
-            var langs = new List<string>((int)count);
+            var count = NativeMethods.oim_language_count(_handle).ToUInt64();
+            var langs = new List<string>(checked((int)count));
             for (ulong i = 0; i < count; i++)
             {
-                var ptr = NativeMethods.oim_language_at(handle, new UIntPtr(i));
+                var ptr = NativeMethods.oim_language_at(_handle, new UIntPtr(i));
                 var tag = PtrToUtf8(ptr);
                 if (!string.IsNullOrEmpty(tag))
                 {
@@ -88,12 +91,6 @@ namespace Oim.Native
                 }
             }
             Languages = langs;
-        }
-
-        /// <summary>Finalizer that releases the native handle if <see cref="Dispose"/> was not called.</summary>
-        ~OimDocument()
-        {
-            DisposeCore();
         }
 
         /// <summary>
@@ -246,24 +243,28 @@ namespace Oim.Native
         /// <summary>Releases the native <c>OimDoc</c> handle.</summary>
         public void Dispose()
         {
-            DisposeCore();
-            GC.SuppressFinalize(this);
-        }
-
-        private void DisposeCore()
-        {
-            if (_handle != IntPtr.Zero)
-            {
-                NativeMethods.oim_free(_handle);
-                _handle = IntPtr.Zero;
-            }
+            _handle.Dispose();
         }
 
         private void ThrowIfDisposed()
         {
-            if (_handle == IntPtr.Zero)
+            if (_handle.IsInvalid || _handle.IsClosed)
             {
                 throw new ObjectDisposedException(nameof(OimDocument));
+            }
+        }
+
+        private sealed class SafeOimHandle : SafeHandleZeroOrMinusOneIsInvalid
+        {
+            public SafeOimHandle(IntPtr handle) : base(ownsHandle: true)
+            {
+                SetHandle(handle);
+            }
+
+            protected override bool ReleaseHandle()
+            {
+                NativeMethods.oim_free(handle);
+                return true;
             }
         }
 
@@ -301,23 +302,23 @@ namespace Oim.Native
             public static extern void oim_free(IntPtr doc);
 
             [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-            public static extern uint oim_width(IntPtr doc);
+            public static extern uint oim_width(SafeOimHandle doc);
 
             [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-            public static extern uint oim_height(IntPtr doc);
+            public static extern uint oim_height(SafeOimHandle doc);
 
             [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-            public static extern UIntPtr oim_language_count(IntPtr doc);
+            public static extern UIntPtr oim_language_count(SafeOimHandle doc);
 
             [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-            public static extern IntPtr oim_language_at(IntPtr doc, UIntPtr index);
+            public static extern IntPtr oim_language_at(SafeOimHandle doc, UIntPtr index);
 
             [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-            public static extern int oim_has_animations(IntPtr doc);
+            public static extern int oim_has_animations(SafeOimHandle doc);
 
             [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
             public static extern OimStatus oim_render_rgba(
-                IntPtr doc,
+                SafeOimHandle doc,
                 byte[]? lang,
                 byte[]? palette,
                 uint width,
@@ -327,7 +328,7 @@ namespace Oim.Native
 
             [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
             public static extern OimStatus oim_render_rgba_at(
-                IntPtr doc,
+                SafeOimHandle doc,
                 byte[]? lang,
                 byte[]? palette,
                 uint width,
@@ -338,7 +339,7 @@ namespace Oim.Native
 
             [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
             public static extern OimStatus oim_render_png(
-                IntPtr doc,
+                SafeOimHandle doc,
                 byte[]? lang,
                 byte[]? palette,
                 uint width,
@@ -350,7 +351,7 @@ namespace Oim.Native
             public static extern void oim_free_buffer(IntPtr ptr, UIntPtr len);
 
             [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
-            public static extern IntPtr oim_hit_test(IntPtr doc, float x, float y, int interactiveOnly);
+            public static extern IntPtr oim_hit_test(SafeOimHandle doc, float x, float y, int interactiveOnly);
 
             [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
             public static extern void oim_free_string(IntPtr ptr);
