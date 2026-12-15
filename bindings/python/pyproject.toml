@@ -7,7 +7,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "oim-render"
-version = "0.2.5"
+version = "0.2.6"
 description = "Pure-native CPU renderer for signed, multilingual .oim.png interactive images (RGBA8, PNG, Pillow, NumPy) — zero WebView, zero browser."
 readme = "README.md"
 license = { text = "Apache-2.0" }
