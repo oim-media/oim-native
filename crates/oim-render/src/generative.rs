@@ -4,7 +4,7 @@
 //! Generated backgrounds: the drawings of `@oim-media/core` (`generative/`), as the same SVG.
 //! `data/generators.json` is the catalogue of the core without its labels.
 
-use crate::color::{ColorContext, parse_css_color};
+use crate::color::{ColorContext, is_markup_color};
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::f64::consts::{PI, TAU};
@@ -752,7 +752,7 @@ pub fn generative_svg(config: &Value, colors: &ColorContext, w: f32, h: f32) -> 
     };
     // A colour reaches the markup: only what reads as one gets there.
     let safe = |v: &Value| {
-        colors.resolve_str(v).filter(|s| parse_css_color(s).is_some()).map(ToString::to_string)
+        colors.resolve_str(v).filter(|s| is_markup_color(s)).map(ToString::to_string)
     };
     let mut stops: Vec<String> = color_field("stops")
         .and_then(Value::as_array)
@@ -989,7 +989,7 @@ mod tests {
             let config = serde_json::json!({
                 "generatorId": id, "seed": -1e300,
                 "params": { "count": 1e300, "layers": "x", "cols": -5, "sizeMin": 1e300 },
-                "colors": { "stops": ["\"/><image href=\"a"], "background": "\"/>" },
+                "colors": { "stops": ["\"/><image href=\"a"], "background": "rgba(0,0,0,1,\"/><image/>)" },
             });
             for (w, h) in [(1.0, 100_000.0), (100_000.0, 1.0)] {
                 let svg = generative_svg(&config, &colors, w, h);

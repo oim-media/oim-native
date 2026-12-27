@@ -3,7 +3,7 @@
 
 //! Pattern tiles (`patterns.ts` of `@oim-media/core`) and the painting of every fill of a layer.
 
-use crate::color::{ColorContext, parse_css_color};
+use crate::color::{ColorContext, is_markup_color};
 use crate::generative::generative_svg;
 use crate::geometry::paths_svg;
 use crate::paint::build_paint;
@@ -23,6 +23,8 @@ const DEFAULT_DISPERSION: f64 = 0.5;
 /// Figures of a drawing. Core holds the spread layout to it; here it is the limit of all.
 const MAX_FIGURES: f64 = 600.0;
 const MAX_FIGURE_MARKUP: usize = 8000;
+/// The schema's own limit.
+const MAX_KINDS: usize = 16;
 /// What a figure that travels in the file may be made of: nothing that loads or multiplies.
 const FIGURE_TAGS: [&str; 14] = [
     "svg", "g", "path", "circle", "ellipse", "rect", "line", "polyline", "polygon", "title", "defs",
@@ -74,7 +76,7 @@ fn attribute<'a>(tag: &'a str, name: &str) -> Option<&'a str> {
 fn custom_figure(item: &str) -> Option<String> {
     let known = |tag: &str| {
         let name = tag.trim_start_matches('/');
-        FIGURE_TAGS.contains(&name.split(|c: char| !c.is_alphanumeric()).next().unwrap_or(""))
+        FIGURE_TAGS.contains(&name.split(|c: char| c.is_whitespace() || matches!(c, '/' | '>')).next().unwrap_or(""))
     };
     if !item.split('<').skip(1).all(known) {
         return None;
@@ -182,8 +184,10 @@ impl Layout<'_> {
         }
         let mut out = Vec::new();
         let own = self.own_colors();
+        let mut left = MAX_FIGURES;
         for group in 0..if own { self.kinds } else { 1 } {
-            let n = if own { self.share(group) } else { self.count.min(MAX_FIGURES) };
+            let n = if own { self.share(group) } else { self.count }.min(left);
+            left -= n;
             let cols = n.sqrt().ceil().max(1.0);
             let grid = TILE / cols;
             for idx in 0..n.ceil() as usize {
@@ -284,7 +288,7 @@ impl Layout<'_> {
 
 /// A colour of the file that is safe inside markup.
 fn css<'a>(value: Option<&'a Value>, colors: &'a ColorContext) -> Option<&'a str> {
-    colors.resolve_str(value?).filter(|s| parse_css_color(s).is_some())
+    colors.resolve_str(value?).filter(|s| is_markup_color(s))
 }
 
 /// The tile of a pattern as SVG, the side it is drawn with and the one it is seen with, in canvas units.
@@ -330,6 +334,7 @@ fn pattern_svg(pat: &Value, colors: &ColorContext) -> (String, f64, f64) {
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
+        .take(MAX_KINDS)
         .map(|s| if s.is_empty() || s.len() > MAX_FIGURE_MARKUP { preset } else { s })
         .collect();
     if items.is_empty() {
@@ -403,6 +408,7 @@ fn draw(svg: String, width: u32, height: u32, tf: Transform) -> Option<Arc<Pixma
     let mut options = usvg::Options::default();
     // A picture the markup names is not loaded: it could be any file of the computer.
     options.image_href_resolver.resolve_string = Box::new(|_, _| None);
+    options.image_href_resolver.resolve_data = Box::new(|_, _, _| None);
     let tree = usvg::Tree::from_str(&key.0, &options).ok()?;
     let mut drawn = Pixmap::new(width, height)?;
     resvg::render(&tree, tf, &mut drawn.as_mut());
@@ -576,12 +582,18 @@ mod tests {
             "<svg><image href='a.png'/></svg>",
             "<!DOCTYPE a><svg></svg>",
             "<g><x:use href='#a'/></g>",
+            "<svg><svg:use href='#a'/></svg>",
             "<svg><style>a{}</style></svg>",
         ] {
             assert_eq!(figure_markup(bad), None, "{bad}");
         }
-        let crowd = json!({ "counts": [1e300, 1e300], "svgs": ["dots", "stars"], "spread": 4 });
+        let crowd = json!({ "counts": vec![1e300; 40], "svgs": vec!["dots"; 40], "spread": 4 });
         let colors = ColorContext::from_document(&Value::Null, None);
-        assert!(pattern_svg(&crowd, &colors).0.len() < 2_000_000);
+        let (svg, ..) = pattern_svg(&crowd, &colors);
+        // Each figure is written up to four times: the copies across the edges.
+        assert!(svg.matches("<use").count() <= 4 * MAX_FIGURES as usize);
+
+        let ink = json!({ "bg": "rgba(0,0,0,1,\"/><image/>)", "colors": ["rgb(0,0,0,1,\"/><image/>)"] });
+        assert!(!pattern_svg(&ink, &colors).0.contains("image"));
     }
 }
