@@ -3,9 +3,10 @@
 
 //! Pure-Rust separable Gaussian blur and CSS-compatible image/backdrop filters.
 
+use crate::color::{ColorContext, parse_css_color};
 use serde_json::Value;
 use std::sync::OnceLock;
-use tiny_skia::Pixmap;
+use tiny_skia::{Color, IntRect, Pixmap, PixmapPaint, Transform};
 
 /// From here three box averages are within 8/255 of the Gaussian and cost the same at any size;
 /// below, the exact kernel is short.
@@ -177,6 +178,109 @@ fn convolve_columns(src: &[u8], dst: &mut [u8], w: usize, kernel: &[f32]) {
             *o = *a as u8;
         }
     }
+}
+
+/// The colour of a glow without one, as the web player paints it.
+const GLOW_FALLBACK: &str = "#f59e0b";
+
+/// Whether `fx` is painted from what the layer draws, not by the layer itself. A text casts its
+/// own shadows, because CSS measures those of a text in another way.
+fn is_layer_filter(fx: &Value, is_text: bool) -> bool {
+    match fx.get("kind").and_then(Value::as_str) {
+        Some("blur") => fx.get("radius").and_then(Value::as_f64).unwrap_or(0.0) > 0.1,
+        Some("shadow") => !is_text && fx.get("inner").and_then(Value::as_bool) != Some(true),
+        Some("glow") => !is_text,
+        _ => false,
+    }
+}
+
+/// Whether the layer has to be painted apart to apply its blur, shadows or glows.
+pub fn has_layer_filters(layer: &Value, is_text: bool) -> bool {
+    layer
+        .get("effects")
+        .and_then(Value::as_array)
+        .is_some_and(|effects| effects.iter().any(|fx| is_layer_filter(fx, is_text)))
+}
+
+/// A CSS `drop-shadow`: a tinted copy of what is painted, blurred with standard deviation
+/// `sigma`, under it. A shape without a fill casts only the shadow of its outline.
+fn drop_shadow(pixmap: &mut Pixmap, dx: f32, dy: f32, sigma: f32, color: Color) {
+    let Some(mut shadow) = Pixmap::new(pixmap.width(), pixmap.height()) else {
+        return;
+    };
+    let copy = PixmapPaint::default();
+    let (dx, dy) = (dx.round() as i32, dy.round() as i32);
+    shadow.draw_pixmap(dx, dy, pixmap.as_ref(), &copy, Transform::identity(), None);
+    let ink = color.premultiply();
+    let ink = [ink.red(), ink.green(), ink.blue(), ink.alpha()];
+    for px in shadow.data_mut().as_chunks_mut::<4>().0 {
+        let alpha = px[3] as f32;
+        *px = ink.map(|c| (c * alpha + 0.5) as u8);
+    }
+    gaussian_blur(&mut shadow, sigma);
+    shadow.draw_pixmap(0, 0, pixmap.as_ref(), &copy, Transform::identity(), None);
+    *pixmap = shadow;
+}
+
+/// Apply the blur, shadows and glows of a layer, in their order, to what it painted alone.
+/// Returns the part of the canvas that ends up painted and where it starts.
+pub fn apply_layer_filters(
+    painted: &Pixmap,
+    layer: &Value,
+    is_text: bool,
+    colors: &ColorContext,
+    transform: Transform,
+) -> Option<(i32, i32, Pixmap)> {
+    let scale = transform.sx.hypot(transform.ky).max(0.01);
+    let number = |fx: &Value, key: &str| fx.get(key).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    let blur_of = |fx: &Value, key: &str| (number(fx, key).max(0.0) * scale).min(MAX_SIGMA);
+    let filters: Vec<&Value> = layer
+        .get("effects")
+        .and_then(Value::as_array)?
+        .iter()
+        .filter(|fx| is_layer_filter(fx, is_text))
+        .collect();
+
+    let margin: f32 = filters
+        .iter()
+        .map(|fx| {
+            let offset = (number(fx, "x").abs() + number(fx, "y").abs()) * scale;
+            (blur_of(fx, "blur") + blur_of(fx, "radius") * 1.4) * 3.0 + offset + 2.0
+        })
+        .sum();
+    let (width, height) = (painted.width(), painted.height());
+    let (x0, y0, x1, y1) = painted_bounds(painted.data(), width as usize)?;
+    let left = (x0 as f32 - margin).max(0.0) as i32;
+    let top = (y0 as f32 - margin).max(0.0) as i32;
+    let right = (x1 as f32 + margin).min(width as f32) as i32;
+    let bottom = (y1 as f32 + margin).min(height as f32) as i32;
+    let mut out = painted.clone_rect(IntRect::from_ltrb(left, top, right, bottom)?)?;
+
+    for fx in filters {
+        let ink = |fallback: &str| {
+            let opacity = fx.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+            fx.get("color").and_then(|c| colors.resolve_color(c, opacity)).unwrap_or_else(|| {
+                let mut c = parse_css_color(fallback).unwrap_or(Color::BLACK);
+                c.set_alpha(opacity.clamp(0.0, 1.0));
+                c
+            })
+        };
+        match fx.get("kind").and_then(Value::as_str) {
+            Some("blur") => gaussian_blur(&mut out, blur_of(fx, "radius")),
+            Some("shadow") => {
+                let (x, y) = (number(fx, "x"), number(fx, "y"));
+                let dx = transform.sx * x + transform.kx * y;
+                let dy = transform.ky * x + transform.sy * y;
+                drop_shadow(&mut out, dx, dy, blur_of(fx, "blur"), ink("#000000"));
+            }
+            _ => {
+                let radius = blur_of(fx, "radius");
+                drop_shadow(&mut out, 0.0, 0.0, radius * 0.4, ink(GLOW_FALLBACK));
+                drop_shadow(&mut out, 0.0, 0.0, radius, ink(GLOW_FALLBACK));
+            }
+        }
+    }
+    Some((left, top, out))
 }
 
 /// What each named filter does: a copy of `packages/spec/filter-presets.json` of
@@ -402,6 +506,53 @@ mod tests {
         assert_eq!(filtered([100, 50, 200], neutral, false), [100, 50, 200]);
         assert_eq!(filtered([0, 0, 0], json!({ "preset": "duotone" }), true), [30, 27, 75]);
         assert_eq!(filtered([0, 0, 0], json!({ "preset": "duotone" }), false), [0, 0, 0]);
+    }
+
+    fn colors() -> ColorContext {
+        ColorContext::from_document(&serde_json::json!({}), None)
+    }
+
+    #[test]
+    fn a_shadow_follows_what_is_painted_with_the_full_blur() {
+        // An outline alone: its inside stays empty, unlike under the shadow of a filled box.
+        let mut outline = Pixmap::new(200, 200).expect("pixmap");
+        let ink = Color::from_rgba8(255, 0, 0, 255);
+        for (x, y, w, h) in [(50.0, 50.0, 100.0, 2.0), (50.0, 148.0, 100.0, 2.0)] {
+            let mut paint = tiny_skia::Paint::default();
+            paint.set_color(ink);
+            let rect = tiny_skia::Rect::from_xywh(x, y, w, h).expect("rect");
+            outline.fill_rect(rect, &paint, Transform::identity(), None);
+        }
+        let layer = serde_json::json!({ "effects": [{ "kind": "shadow", "x": 4, "y": 6, "color": "#0000ff" }] });
+        let (left, top, out) =
+            apply_layer_filters(&outline, &layer, false, &colors(), Transform::identity()).expect("painted");
+        let at = |x: i32, y: i32| out.pixel((x - left) as u32, (y - top) as u32).expect("inside");
+        assert_eq!((at(100, 51).red(), at(100, 51).blue()), (255, 0));
+        assert_eq!((at(100, 57).red(), at(100, 57).blue()), (0, 255));
+        assert_eq!(at(100, 100).alpha(), 0);
+
+        // Chrome: 20 px of blur leave 16 % of the ink 20 px away from a straight edge.
+        let mut half = Pixmap::new(400, 400).expect("pixmap");
+        let rect = tiny_skia::Rect::from_xywh(0.0, 200.0, 400.0, 200.0).expect("rect");
+        half.fill_rect(rect, &tiny_skia::Paint::default(), Transform::identity(), None);
+        let layer = serde_json::json!({ "effects": [{ "kind": "shadow", "blur": 20 }] });
+        let (left, top, out) =
+            apply_layer_filters(&half, &layer, false, &colors(), Transform::identity()).expect("painted");
+        let alpha = out.pixel((200 - left) as u32, (180 - top) as u32).expect("inside").alpha();
+        assert!((36..=46).contains(&alpha), "{alpha}");
+    }
+
+    #[test]
+    fn a_text_casts_its_own_shadow_and_hostile_numbers_do_not_hang() {
+        let shadow = serde_json::json!({ "effects": [{ "kind": "shadow", "blur": 4 }] });
+        assert!(has_layer_filters(&shadow, false) && !has_layer_filters(&shadow, true));
+        let mut dot = Pixmap::new(20, 20).expect("pixmap");
+        dot.fill(Color::BLACK);
+        let layer = serde_json::json!({ "effects": [
+            { "kind": "shadow", "x": 1e300, "y": -1e300, "blur": 1e300 },
+            { "kind": "glow", "radius": 1e300 }, { "kind": "blur", "radius": 1e300 }] });
+        let done = apply_layer_filters(&dot, &layer, false, &colors(), Transform::identity());
+        assert_eq!(done.map(|(x, y, p)| (x, y, p.width())), Some((0, 0, 20)));
     }
 
     #[test]

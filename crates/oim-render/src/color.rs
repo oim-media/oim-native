@@ -44,12 +44,7 @@ impl ColorContext {
                         .is_none_or(|arr| arr.iter().any(|v| v.as_str() == Some(*p)))
                 })
                 .or(if has_light_and_dark { Some("light") } else { None })
-                .or(default_pal)
-                .or_else(|| {
-                    palette_modes
-                        .and_then(|arr| arr.first())
-                        .and_then(Value::as_str)
-                });
+                .or(default_pal);
 
             if let Some(ap) = active_pal {
                 ctx.mode = Some(ap.to_string());
@@ -62,9 +57,9 @@ impl ColorContext {
                             ctx.vars.insert(var_name.clone(), s.clone());
                         }
                         Value::Object(mode_map) => {
-                            let resolved = active_pal
-                                .and_then(|p| mode_map.get(p).and_then(Value::as_str))
-                                .or_else(|| mode_map.values().next().and_then(Value::as_str));
+                            // With no active palette, each colour paints its own `fallback`.
+                            let resolved =
+                                active_pal.and_then(|p| mode_map.get(p).and_then(Value::as_str));
                             if let Some(s) = resolved {
                                 ctx.vars.insert(var_name.clone(), s.to_string());
                             }
@@ -228,5 +223,26 @@ fn parse_alpha(s: &str) -> Option<u8> {
     } else {
         let v: f32 = t.parse().ok()?;
         Some((v * 255.0).round().clamp(0.0, 255.0) as u8)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn without_an_active_palette_a_colour_paints_its_fallback() {
+        let mut doc = json!({ "variables": {
+            "modes": { "palette": ["night", "pumpkin"] },
+            "values": { "outline": { "night": "#111111", "pumpkin": "#222222" } } } });
+        let bound = json!({ "var": "outline", "fallback": "#333333" });
+        let color = |doc: &Value, asked: Option<&str>| {
+            ColorContext::from_document(doc, asked).resolve_str(&bound).map(str::to_string)
+        };
+        assert_eq!(color(&doc, None).as_deref(), Some("#333333"));
+        assert_eq!(color(&doc, Some("pumpkin")).as_deref(), Some("#222222"));
+        doc["variables"]["defaults"] = json!({ "palette": "night" });
+        assert_eq!(color(&doc, None).as_deref(), Some("#111111"));
     }
 }

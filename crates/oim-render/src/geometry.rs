@@ -1,18 +1,17 @@
 // Copyright (c) 2026 Xue Studios LLC
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::color::{ColorContext, parse_css_color};
-use crate::effects::{apply_image_filters, gaussian_blur};
+use crate::color::ColorContext;
+use crate::effects::apply_image_filters;
 use crate::generative::{paint_generative_fill, paint_pattern_fill};
 use crate::paint::{
-    build_paint, decode_data_uri_pixmap_cached, draw_fitted_pixmap_ex, parse_blend_mode,
-    resolve_resource,
+    build_paint, paint_image_fill, parse_blend_mode, resolve_resource,
 };
 use serde_json::Value;
 use std::f32::consts::PI;
 use std::fmt::Write as _;
 use tiny_skia::{
-    BlendMode, FillRule, LineCap, LineJoin, Mask, Paint, Path, PathBuilder, Pixmap, PixmapPaint,
+    FillRule, LineCap, LineJoin, Mask, Path, PathBuilder, Pixmap, PixmapPaint,
     Rect, Stroke, StrokeDash, Transform,
 };
 
@@ -399,27 +398,7 @@ pub fn paint_shape_masked(
         for raw_fill in fills.iter().rev() {
             let fill = resolve_resource(raw_fill, resources);
             if fill.get("kind").and_then(Value::as_str) == Some("image") {
-                if let Some(uri) = fill.get("src").and_then(Value::as_str)
-                    && uri.starts_with("data:image/")
-                    && let Some(pm) = decode_data_uri_pixmap_cached(uri)
-                {
-                    let fit = fill.get("fit").and_then(Value::as_str).unwrap_or("cover");
-                    let flip_x = fill.get("flipX").and_then(Value::as_bool).unwrap_or(false);
-                    let flip_y = fill.get("flipY").and_then(Value::as_bool).unwrap_or(false);
-                    let op = fill.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
-                    draw_fitted_pixmap_ex(
-                        &mut tmp,
-                        &pm,
-                        w,
-                        h,
-                        fit,
-                        flip_x,
-                        flip_y,
-                        transform,
-                        op * layer_opacity,
-                        BlendMode::SourceOver,
-                    );
-                }
+                paint_image_fill(&mut tmp, fill, w, h, transform, layer_opacity);
             } else if let Some(paint) = build_paint(fill, colors, w, h, layer_opacity) {
                 tmp.fill_path(&rect_path, &paint, FillRule::Winding, transform, None);
             }
@@ -611,21 +590,15 @@ pub fn apply_mask_layer(
     }
 }
 
-/// Paint fills, simple drop shadows, and strokes for a geometric `Path`.
-#[allow(clippy::too_many_arguments)]
-pub fn paint_shape(
-    pixmap: &mut Pixmap,
-    path: &Path,
-    layer: &Value,
-    colors: &ColorContext,
-    resources: Option<&Value>,
-    w: f32,
-    h: f32,
-    transform: Transform,
-    layer_opacity: f32,
-) {
-    let blend = parse_blend_mode(layer.get("blend").and_then(Value::as_str));
-    // Backdrop filter effect (e.g. `filter-shape`: filters pixels behind the shape clipped by its silhouette)
+/// Filter what is already painted behind the shape, inside its outline (`backdrop` effects).
+pub fn paint_backdrop(pixmap: &mut Pixmap, layer: &Value, w: f32, h: f32, transform: Transform) {
+    let Some(path) = layer
+        .get("geometry")
+        .and_then(|g| build_shape_path(g, layer.get("corners"), w, h))
+    else {
+        return;
+    };
+    let path = &path;
     if let Some(effects) = layer.get("effects").and_then(Value::as_array) {
         let scale = (transform.sx.hypot(transform.ky)).max(0.01);
         for fx in effects {
@@ -661,106 +634,45 @@ pub fn paint_shape(
             }
         }
     }
+}
 
-    // Drop shadow effects (with real Gaussian blur when blur > 0)
-    if let Some(effects) = layer.get("effects").and_then(Value::as_array) {
-        let scale = (transform.sx.hypot(transform.ky)).max(0.01);
-        for fx in effects {
-            if fx.get("kind").and_then(Value::as_str) == Some("shadow")
-                && !fx.get("inner").and_then(Value::as_bool).unwrap_or(false)
-            {
-                let sx = fx.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                let sy = fx.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                let blur = fx.get("blur").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                let op = fx.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
-                let col = fx
-                    .get("color")
-                    .and_then(|c| colors.resolve_color(c, op * layer_opacity))
-                    .unwrap_or_else(|| {
-                        let mut c = parse_css_color("#000000").unwrap_or(tiny_skia::Color::BLACK);
-                        c.set_alpha((op * layer_opacity).clamp(0.0, 1.0));
-                        c
-                    });
-                let mut sp = Paint::default();
-                sp.set_color(col);
-                sp.anti_alias = true;
-                let stf = transform.pre_translate(sx, sy);
-                if blur > 0.1 {
-                    if let Some(mut shadow_pm) = Pixmap::new(pixmap.width(), pixmap.height()) {
-                        shadow_pm.fill_path(path, &sp, FillRule::Winding, stf, None);
-                        // CSS box-shadow blur radius = 2 * sigma
-                        gaussian_blur(&mut shadow_pm, (blur * 0.5) * scale);
-                        // CSS box-shadow does not paint inside the element's own border box
-                        let clear_paint = Paint {
-                            blend_mode: BlendMode::DestinationOut,
-                            anti_alias: true,
-                            ..Paint::default()
-                        };
-                        shadow_pm.fill_path(path, &clear_paint, FillRule::Winding, transform, None);
-                        pixmap.draw_pixmap(
-                            0,
-                            0,
-                            shadow_pm.as_ref(),
-                            &PixmapPaint::default(),
-                            Transform::identity(),
-                            None,
-                        );
-                    }
-                } else {
-                    pixmap.fill_path(path, &sp, FillRule::Winding, stf, None);
-                }
-            }
-        }
-    }
-
+/// Paint fills and strokes for a geometric `Path`.
+#[allow(clippy::too_many_arguments)]
+pub fn paint_shape(
+    pixmap: &mut Pixmap,
+    path: &Path,
+    layer: &Value,
+    colors: &ColorContext,
+    resources: Option<&Value>,
+    w: f32,
+    h: f32,
+    transform: Transform,
+    layer_opacity: f32,
+) {
+    let blend = parse_blend_mode(layer.get("blend").and_then(Value::as_str));
     // Fills (CSS stack order: last fill at bottom, fills[0] on top)
     if let Some(fills) = layer.get("fills").and_then(Value::as_array) {
         for raw_fill in fills.iter().rev() {
             let fill = resolve_resource(raw_fill, resources);
             if fill.get("kind").and_then(Value::as_str) == Some("image") {
-                if let Some(uri) = fill.get("src").and_then(Value::as_str)
-                    && uri.starts_with("data:image/")
-                    && let Some(pm) = decode_data_uri_pixmap_cached(uri)
-                {
-                    let fit = fill.get("fit").and_then(Value::as_str).unwrap_or("cover");
-                    let flip_x = fill.get("flipX").and_then(Value::as_bool).unwrap_or(false);
-                    let flip_y = fill.get("flipY").and_then(Value::as_bool).unwrap_or(false);
-                    let op = fill.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
-                    let mut mask = tiny_skia::Mask::new(pixmap.width(), pixmap.height());
+                if let Some(mut tmp) = Pixmap::new(pixmap.width(), pixmap.height()) {
+                    paint_image_fill(&mut tmp, fill, w, h, transform, layer_opacity);
+                    let mut mask = Mask::new(pixmap.width(), pixmap.height());
                     if let Some(m) = mask.as_mut() {
                         m.fill_path(path, FillRule::Winding, true, transform);
                     }
-                    // Draw clipped image via temporary pixmap when mask is active
-                    if let Some(mut tmp) = Pixmap::new(pixmap.width(), pixmap.height()) {
-                        draw_fitted_pixmap_ex(
-                            &mut tmp,
-                            &pm,
-                            w,
-                            h,
-                            fit,
-                            flip_x,
-                            flip_y,
-                            transform,
-                            op * layer_opacity,
-                            BlendMode::SourceOver,
-                        );
-                        if let Some(filters) = fill.get("filters") {
-                            let scale = (transform.sx.hypot(transform.ky)).max(0.01);
-                            apply_image_filters(&mut tmp, filters, scale, false);
-                        }
-                        let pp = PixmapPaint {
-                            blend_mode: blend,
-                            ..PixmapPaint::default()
-                        };
-                        pixmap.draw_pixmap(
-                            0,
-                            0,
-                            tmp.as_ref(),
-                            &pp,
-                            Transform::identity(),
-                            mask.as_ref(),
-                        );
-                    }
+                    let pp = PixmapPaint {
+                        blend_mode: blend,
+                        ..PixmapPaint::default()
+                    };
+                    pixmap.draw_pixmap(
+                        0,
+                        0,
+                        tmp.as_ref(),
+                        &pp,
+                        Transform::identity(),
+                        mask.as_ref(),
+                    );
                 }
             } else if fill.get("kind").and_then(Value::as_str) == Some("pattern") {
                 if let Some(pat) = fill.get("pattern") {
@@ -830,6 +742,26 @@ fn clone_around(
     let bottom = clamp((b.bottom() + margin).ceil(), pixmap.height());
     let rect = tiny_skia::IntRect::from_ltrb(left, top, right, bottom)?;
     Some((left, top, pixmap.clone_rect(rect)?))
+}
+
+/// Trim the box `(0..w, 0..h)` of a picture to the rounded corners of its layer.
+pub fn round_corners(
+    pixmap: &mut Pixmap,
+    corners: Option<&Value>,
+    w: f32,
+    h: f32,
+    transform: Transform,
+) {
+    let radii = parse_corners(corners, w, h);
+    if radii == [0.0; 4] {
+        return;
+    }
+    if let Some(path) = rounded_rect_path(0.0, 0.0, w, h, radii)
+        && let Some(mut mask) = Mask::new(pixmap.width(), pixmap.height())
+    {
+        mask.fill_path(&path, FillRule::Winding, true, transform);
+        pixmap.apply_mask(&mask);
+    }
 }
 
 fn parse_corners(corners: Option<&Value>, w: f32, h: f32) -> [f32; 4] {
@@ -962,4 +894,20 @@ fn escape_attr(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_picture_takes_the_corners_of_its_layer() {
+        let mut pm = Pixmap::new(100, 100).expect("pixmap");
+        pm.fill(tiny_skia::Color::BLACK);
+        let half = Transform::from_scale(0.5, 0.5);
+        round_corners(&mut pm, Some(&serde_json::json!([40, 0, 0, 0])), 200.0, 200.0, half);
+        let alpha = |x, y| pm.pixel(x, y).map(|p| p.alpha());
+        assert_eq!((alpha(1, 1), alpha(98, 1), alpha(50, 50)), (Some(0), Some(255), Some(255)));
+    }
 }
