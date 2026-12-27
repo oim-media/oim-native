@@ -19,15 +19,22 @@ pub fn embedded_fonts(meta: &Value) -> Vec<(&str, Vec<u8>)> {
 }
 
 /// Add the document's fonts to a `fontdb::Database` in place of the installed ones of the same
-/// family, as `@font-face` does. A macro because the two text engines use different `fontdb` versions.
+/// family, as `@font-face` does. One that does not load, or that is of another family than it
+/// declares, takes nobody's place: a file cannot leave the text without fonts. A macro because the two text engines use different `fontdb` versions.
 macro_rules! load_embedded_fonts {
     ($db:expr, $meta:expr) => {
-        let fonts = crate::woff::embedded_fonts($meta);
-        let same = |name: &str| fonts.iter().any(|(family, _)| family.eq_ignore_ascii_case(name));
-        let installed: Vec<_> =
-            $db.faces().filter(|f| f.families.iter().any(|(n, _)| same(n))).map(|f| f.id).collect();
-        installed.into_iter().for_each(|id| $db.remove_face(id));
-        fonts.into_iter().for_each(|(_, sfnt)| $db.load_font_data(sfnt));
+        let installed: std::collections::HashSet<_> = $db.faces().map(|f| f.id).collect();
+        for (family, sfnt) in crate::woff::embedded_fonts($meta) {
+            $db.load_font_data(sfnt);
+            let (old, new): (Vec<_>, Vec<_>) = $db
+                .faces()
+                .filter(|f| f.families.iter().any(|(name, _)| name.eq_ignore_ascii_case(family)))
+                .map(|f| f.id)
+                .partition(|id| installed.contains(id));
+            if !new.is_empty() {
+                old.into_iter().for_each(|id| $db.remove_face(id));
+            }
+        }
     };
 }
 pub(crate) use load_embedded_fonts;
@@ -172,7 +179,12 @@ mod tests {
         db.load_font_data(TTF.to_vec());
         let installed = db.faces().next().unwrap().id;
         let family = db.faces().next().unwrap().families[0].0.clone();
-        let data = base64::engine::general_purpose::STANDARD.encode(WOFF2);
+        let encode = |font: &[u8]| base64::engine::general_purpose::STANDARD.encode(font);
+        let broken = json!({ "fonts": [{ "family": family, "data": encode(b"OTTO, and no tables") }] });
+        load_embedded_fonts!(db, &broken);
+        assert_eq!(db.faces().next().unwrap().id, installed);
+
+        let data = encode(WOFF2);
         let document = json!({ "fonts": [{ "family": family, "data": data }] });
         load_embedded_fonts!(db, &document);
         assert_eq!(db.len(), 1);

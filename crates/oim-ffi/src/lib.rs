@@ -39,7 +39,7 @@ fn write_status(out: *mut OimStatus, status: OimStatus) {
 fn map_error(err: RenderError) -> OimStatus {
     match err {
         RenderError::Extract(OimError::NotOim) => OimStatus::ErrNotOim,
-        RenderError::Extract(_) => OimStatus::ErrCorrupt,
+        RenderError::Extract(_) | RenderError::Unpaintable => OimStatus::ErrCorrupt,
         RenderError::Refused(_) => OimStatus::ErrRefused,
         RenderError::InvalidCanvas => OimStatus::ErrInvalidCanvas,
         RenderError::PngEncode(_) => OimStatus::ErrEncode,

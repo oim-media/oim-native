@@ -167,6 +167,10 @@ pub fn render_text_layer(
 
     // Build layer at opacity 1.0 into a cached padded pixmap, then composite with `layer_opacity`.
     let build_opacity = 1.0_f32;
+    // The layout panics without a single font to fall back to.
+    if font_system.db().is_empty() {
+        return;
+    }
     let Some(text_block) = layer.get("text") else {
         return;
     };
@@ -964,12 +968,15 @@ mod tests {
     use serde_json::json;
 
     /// A text written with a font that is neither bold nor slanted: how much ink, and its pixels.
-    fn ink(content: &str, mut font: Value) -> (u64, Vec<u8>) {
+    fn ink(content: &str, font: Value) -> (u64, Vec<u8>) {
         let mut db = fontdb::Database::new();
         db.load_font_data(include_bytes!("../tests/data/fraunces.ttf").to_vec());
-        let family = db.faces().next().unwrap().families[0].0.clone();
+        ink_with(db, content, font)
+    }
+
+    fn ink_with(db: fontdb::Database, content: &str, mut font: Value) -> (u64, Vec<u8>) {
         let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
-        font["family"] = json!(family);
+        font["family"] = json!("Fraunces");
         font["size"] = json!(60);
         let layer = json!({ "text": {
             "content": content, "font": font,
@@ -992,6 +999,12 @@ mod tests {
             1.0,
         );
         (pixmap.data().iter().map(|v| *v as u64).sum(), pixmap.take())
+    }
+
+    #[test]
+    fn a_text_without_any_font_is_left_out() {
+        let (ink, _) = ink_with(fontdb::Database::new(), "Similar", json!({}));
+        assert_eq!(ink, 0);
     }
 
     #[test]

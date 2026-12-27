@@ -57,6 +57,8 @@ pub enum RenderError {
     InvalidCanvas,
     /// Failed to encode rendered image as PNG.
     PngEncode(String),
+    /// The data of the document broke one of the libraries that paint it.
+    Unpaintable,
 }
 
 impl fmt::Display for RenderError {
@@ -66,6 +68,7 @@ impl fmt::Display for RenderError {
             Self::Refused(s) => write!(f, "OIM security verification refused file: {s:?}"),
             Self::InvalidCanvas => write!(f, "invalid OIM canvas dimensions"),
             Self::PngEncode(e) => write!(f, "failed to encode PNG: {e}"),
+            Self::Unpaintable => write!(f, "the OIM document cannot be painted"),
         }
     }
 }
@@ -116,6 +119,13 @@ impl RenderedImage {
         }
         Ok(out)
     }
+}
+
+/// A panic must not cross into the program that opens a file: from C it would close it.
+fn no_panic<T>(paint: impl FnOnce() -> Result<T, RenderError>) -> Result<T, RenderError> {
+    // The caches a panic leaves half written are only read through their locks, poisoned or not.
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(paint))
+        .unwrap_or(Err(RenderError::Unpaintable))
 }
 
 type CanvasBgCache = Mutex<HashMap<(u32, u32, bool, String), Arc<Pixmap>>>;
@@ -272,6 +282,10 @@ impl OimDocument {
     }
 
     fn render_pixmap(&self, options: &RenderOptions) -> Result<Pixmap, RenderError> {
+        no_panic(|| self.paint_document(options))
+    }
+
+    fn paint_document(&self, options: &RenderOptions) -> Result<Pixmap, RenderError> {
         let out_w = options.width.unwrap_or(self.canvas_width);
         let out_h = options.height.unwrap_or(self.canvas_height);
         if out_w == 0 || out_h == 0 || out_w > 8192 || out_h > 8192 {
@@ -843,4 +857,15 @@ fn resolve_active_language(available: &[String], requested: Option<&str>) -> Str
         .first()
         .cloned()
         .unwrap_or_else(|| DEFAULT_LANGUAGE.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_panic_while_painting_is_an_error() {
+        let result: Result<(), _> = no_panic(|| panic!("a font without glyphs"));
+        assert!(matches!(result, Err(RenderError::Unpaintable)));
+    }
 }
