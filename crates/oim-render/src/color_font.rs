@@ -118,7 +118,11 @@ pub fn has_bounded_colors(sfnt: &[u8]) -> bool {
     let colors = (0..tables).map(|n| 12 + n * 16).filter(|at| sfnt.get(*at..at + 4) == Some(b"COLR"));
     colors
         .filter_map(|at| sfnt.get(number(sfnt, at + 8, 4)?..))
-        .all(|table| has_bounded_layers(table) && ColorGlyphs::new(table).is_none_or(|g| g.is_bounded()))
+        .all(|table| {
+            // A table of version 1 that is not understood here could still be painted.
+            let flat = number(table, 0, 2) == Some(0);
+            has_bounded_layers(table) && (flat || ColorGlyphs::new(table).is_some_and(|g| g.is_bounded()))
+        })
 }
 
 /// The same for the flat glyphs of version 0, that any version may bring: a list of layers each.
@@ -191,6 +195,10 @@ mod tests {
         assert!(has_bounded_colors(&unordered));
         unordered[28 + 39] = 10;
         assert!(!has_bounded_colors(&unordered));
+        // Or that does not say where its glyphs are.
+        let mut lost = doubling(1);
+        lost[28 + 17] = 0;
+        assert!(!has_bounded_colors(&lost));
         // One that only has letters is fine.
         assert!(has_bounded_colors(include_bytes!("../tests/data/fraunces.ttf")));
     }

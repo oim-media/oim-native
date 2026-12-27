@@ -17,10 +17,11 @@ pub fn embedded_fonts(meta: &Value) -> Vec<(&str, Vec<u8>)> {
             let mut sfnt = decode_font_to_sfnt(&raw)?;
             // A collection of fonts could bring one that the check below does not see.
             let single = [&b"\x00\x01\x00\x00"[..], b"OTTO", b"true"].contains(&sfnt.get(..4)?);
+            // Before the check, so that what is checked is what is painted.
+            hide_svg_glyphs(&mut sfnt);
             if !single || !has_bounded_colors(&sfnt) {
                 return None;
             }
-            hide_svg_glyphs(&mut sfnt);
             Some((font.get("family")?.as_str()?, sfnt))
         })
         .collect()
