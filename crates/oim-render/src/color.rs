@@ -126,7 +126,7 @@ impl ColorContext {
 /// Parse common CSS colors: `#rgb`, `#rgba`, `#rrggbb`, `#rrggbbaa`, `rgb()`, `rgba()`, `transparent`, `black`, `white`.
 /// Whether a colour of the file can go inside markup: the parser reads some that carry more than a colour.
 pub fn is_markup_color(raw: &str) -> bool {
-    parse_css_color(raw).is_some() && !raw.contains(['"', '\'', '<', '>', '&'])
+    raw.len() <= 64 && parse_css_color(raw).is_some() && !raw.contains(['"', '\'', '<', '>', '&'])
 }
 
 pub fn parse_css_color(raw: &str) -> Option<Color> {

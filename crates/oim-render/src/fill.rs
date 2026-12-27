@@ -327,7 +327,8 @@ fn pattern_svg(pat: &Value, colors: &ColorContext) -> (String, f64, f64) {
     if inks.is_empty() {
         inks.push("#000000");
     }
-    let preset = pat.get("preset").and_then(Value::as_str).unwrap_or("clouds");
+    let fits = |s: &&str| s.len() <= MAX_FIGURE_MARKUP;
+    let preset = pat.get("preset").and_then(Value::as_str).filter(fits).unwrap_or("clouds");
     let mut items: Vec<&str> = pat
         .get("svgs")
         .and_then(Value::as_array)
@@ -335,7 +336,7 @@ fn pattern_svg(pat: &Value, colors: &ColorContext) -> (String, f64, f64) {
         .flatten()
         .filter_map(Value::as_str)
         .take(MAX_KINDS)
-        .map(|s| if s.is_empty() || s.len() > MAX_FIGURE_MARKUP { preset } else { s })
+        .map(|s| if s.is_empty() || !fits(&s) { preset } else { s })
         .collect();
     if items.is_empty() {
         items.push(preset);
@@ -595,5 +596,11 @@ mod tests {
 
         let ink = json!({ "bg": "rgba(0,0,0,1,\"/><image/>)", "colors": ["rgb(0,0,0,1,\"/><image/>)"] });
         assert!(!pattern_svg(&ink, &colors).0.contains("image"));
+
+        let long = format!("rgb(0,0,0,1,{})", "0".repeat(100_000));
+        let figure = format!("<svg><path d=\"{}\"/></svg>", "M0 0".repeat(30_000));
+        for huge in [json!({ "bg": long, "colors": [long] }), json!({ "preset": figure })] {
+            assert!(pattern_svg(&huge, &colors).0.len() < 100_000);
+        }
     }
 }
