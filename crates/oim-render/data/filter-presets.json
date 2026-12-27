@@ -1,0 +1,17 @@
+{
+  "grayscale": [{"op": "grayscale", "amount": 1}],
+  "sepia": [{"op": "sepia", "amount": 0.8}],
+  "high-contrast": [{"op": "contrast", "amount": 1.5}, {"op": "saturate", "amount": 1.2}],
+  "vintage": [{"op": "sepia", "amount": 0.35}, {"op": "contrast", "amount": 1.1}, {"op": "saturate", "amount": 0.85}, {"op": "brightness", "amount": 1.05}],
+  "cool": [{"op": "saturate", "amount": 1.1}, {"op": "hue-rotate", "amount": 15}, {"op": "brightness", "amount": 1.02}],
+  "warm": [{"op": "saturate", "amount": 1.15}, {"op": "hue-rotate", "amount": -12}, {"op": "brightness", "amount": 1.03}],
+  "faded": [{"op": "contrast", "amount": 0.85}, {"op": "brightness", "amount": 1.1}, {"op": "saturate", "amount": 0.8}],
+  "cinema": [{"op": "contrast", "amount": 1.25}, {"op": "saturate", "amount": 1.1}, {"op": "hue-rotate", "amount": -8}, {"op": "brightness", "amount": 0.95}],
+  "nordic": [{"op": "saturate", "amount": 0.7}, {"op": "hue-rotate", "amount": 20}, {"op": "brightness", "amount": 1.05}, {"op": "contrast", "amount": 1.1}],
+  "sunset": [{"op": "sepia", "amount": 0.4}, {"op": "saturate", "amount": 1.4}, {"op": "hue-rotate", "amount": -20}, {"op": "brightness", "amount": 1.05}],
+  "noir": [{"op": "grayscale", "amount": 1}, {"op": "contrast", "amount": 1.6}, {"op": "brightness", "amount": 0.9}],
+  "dramatic": [{"op": "contrast", "amount": 1.6}, {"op": "saturate", "amount": 1.3}, {"op": "brightness", "amount": 0.95}],
+  "cyberpunk": [{"op": "contrast", "amount": 1.3}, {"op": "saturate", "amount": 1.8}, {"op": "hue-rotate", "amount": 140}],
+  "pastel": [{"op": "brightness", "amount": 1.15}, {"op": "saturate", "amount": 1.3}, {"op": "contrast", "amount": 0.9}, {"op": "hue-rotate", "amount": -5}],
+  "vhs": [{"op": "sepia", "amount": 0.2}, {"op": "contrast", "amount": 1.2}, {"op": "saturate", "amount": 1.5}, {"op": "hue-rotate", "amount": 30}, {"op": "brightness", "amount": 1.05}]
+}

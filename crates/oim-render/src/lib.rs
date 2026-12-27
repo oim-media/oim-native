@@ -617,11 +617,8 @@ impl OimDocument {
                         && uri.starts_with("data:image/")
                         && let Some(cached) = decode_data_uri_pixmap_cached(uri)
                     {
-                        if let Some(filters) = img.get("filters") {
-                            let mut pm = (*cached).clone();
-                            apply_image_filters(&mut pm, filters, 1.0);
-                            draw_fitted_pixmap(pixmap, &pm, w, h, fit, tf, opacity);
-                        } else if tf.kx.abs() < 1e-4 && tf.ky.abs() < 1e-4 && tf.sx > 0.0 && tf.sy > 0.0 {
+                        let filters = img.get("filters");
+                        if tf.kx.abs() < 1e-4 && tf.ky.abs() < 1e-4 && tf.sx > 0.0 && tf.sy > 0.0 {
                             let dst_w = (w * tf.sx).round().clamp(1.0, 4096.0) as u32;
                             let dst_h = (h * tf.sy).round().clamp(1.0, 4096.0) as u32;
                             let mut hasher = DefaultHasher::new();
@@ -646,6 +643,9 @@ impl OimDocument {
                                     Transform::from_scale(dst_w as f32 / w, dst_h as f32 / h),
                                     1.0,
                                 );
+                                if let Some(filters) = filters {
+                                    apply_image_filters(&mut spm, filters, tf.sx, false);
+                                }
                                 let arc = Arc::new(spm);
                                 let mut guard = self
                                     .scaled_image_cache
@@ -657,7 +657,6 @@ impl OimDocument {
                                 guard.insert(skey, Arc::clone(&arc));
                                 arc
                             } else {
-                                draw_fitted_pixmap(pixmap, &cached, w, h, fit, tf, opacity);
                                 return;
                             };
                             let paint = PixmapPaint {
@@ -672,6 +671,12 @@ impl OimDocument {
                                 Transform::identity(),
                                 None,
                             );
+                        } else if let Some(filters) = filters {
+                            // Rotated: filtered at the picture's own size, so the blur is measured in it.
+                            let mut pm = (*cached).clone();
+                            let shown = (w / pm.width() as f32).max(h / pm.height() as f32).max(1e-3);
+                            apply_image_filters(&mut pm, filters, 1.0 / shown, false);
+                            draw_fitted_pixmap(pixmap, &pm, w, h, fit, tf, opacity);
                         } else {
                             draw_fitted_pixmap(pixmap, &cached, w, h, fit, tf, opacity);
                         }

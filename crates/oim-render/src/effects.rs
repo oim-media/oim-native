@@ -4,6 +4,7 @@
 //! Pure-Rust separable Gaussian blur and CSS-compatible image/backdrop filters.
 
 use serde_json::Value;
+use std::sync::OnceLock;
 use tiny_skia::Pixmap;
 
 /// From here three box averages are within 8/255 of the Gaussian and cost the same at any size;
@@ -178,112 +179,120 @@ fn convolve_columns(src: &[u8], dst: &mut [u8], w: usize, kernel: &[f32]) {
     }
 }
 
-/// Apply OIM 2.0 `imageFiltersSchema` (`preset`, `blur`, `brightness`, `contrast`, `saturate`)
-/// in-place on a premultiplied `Pixmap`.
-pub fn apply_image_filters(pixmap: &mut Pixmap, filters: &Value, scale: f32) {
-    let preset = filters.get("preset").and_then(Value::as_str);
-    let brightness = filters
-        .get("brightness")
-        .and_then(Value::as_f64)
-        .map(|v| v as f32);
-    let contrast = filters
-        .get("contrast")
-        .and_then(Value::as_f64)
-        .map(|v| v as f32);
-    let saturate = filters
-        .get("saturate")
-        .and_then(Value::as_f64)
-        .map(|v| v as f32);
-    let blur = filters
-        .get("blur")
-        .and_then(Value::as_f64)
-        .map(|v| v as f32)
-        .unwrap_or(0.0);
+/// What each named filter does: a copy of `packages/spec/filter-presets.json` of
+/// github.com/oim-media/oim. Replace the file to update it; there is nothing to port by hand.
+fn filter_presets() -> &'static Value {
+    static TABLE: OnceLock<Value> = OnceLock::new();
+    TABLE.get_or_init(|| {
+        serde_json::from_str(include_str!("../data/filter-presets.json")).unwrap_or(Value::Null)
+    })
+}
 
-    let has_color_op =
-        preset.is_some() || brightness.is_some() || contrast.is_some() || saturate.is_some();
+/// Rows of red, green and blue: how much of each channel, and what is added at the end.
+type ColorMatrix = [[f32; 4]; 3];
 
-    if has_color_op {
-        for px in pixmap.data_mut().as_chunks_mut::<4>().0.iter_mut() {
-            let a = px[3];
-            if a == 0 {
-                continue;
+/// A CSS filter function as a colour matrix (W3C Filter Effects 1); `None` for an unknown name.
+fn css_filter_matrix(op: &str, amount: f32) -> Option<ColorMatrix> {
+    let diagonal = |v: f32, add: f32| [[v, 0.0, 0.0, add], [0.0, v, 0.0, add], [0.0, 0.0, v, add]];
+    // From the full effect (`k` = 0) to the untouched colour (`k` = 1).
+    let towards_identity = |full: [[f32; 3]; 3], k: f32| {
+        let mut m = diagonal(k, 0.0);
+        for (row, full_row) in m.iter_mut().zip(full) {
+            for (v, f) in row.iter_mut().zip(full_row) {
+                *v += f * (1.0 - k);
             }
-            let af = a as f32 / 255.0;
-            let mut r = (px[0] as f32 / af) / 255.0;
-            let mut g = (px[1] as f32 / af) / 255.0;
-            let mut b = (px[2] as f32 / af) / 255.0;
-
-            if let Some(p) = preset {
-                match p {
-                    "grayscale" | "bw" | "noir" => {
-                        let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                        r = l;
-                        g = l;
-                        b = l;
-                        if p == "noir" {
-                            r = ((r - 0.5) * 1.3 + 0.5).clamp(0.0, 1.0);
-                            g = r;
-                            b = r;
-                        }
-                    }
-                    "sepia" | "vintage" => {
-                        let nr = (r * 0.393 + g * 0.769 + b * 0.189).min(1.0);
-                        let ng = (r * 0.349 + g * 0.686 + b * 0.168).min(1.0);
-                        let nb = (r * 0.272 + g * 0.534 + b * 0.131).min(1.0);
-                        r = nr;
-                        g = ng;
-                        b = nb;
-                    }
-                    "invert" => {
-                        r = 1.0 - r;
-                        g = 1.0 - g;
-                        b = 1.0 - b;
-                    }
-                    "duotone" => {
-                        // Exact sRGB duotone matrix from @oim-media/scene/src/blocks/duotone.ts:
-                        // shadows = #1e1b4b (0.118, 0.106, 0.294), lights = #fbbf24 (0.984, 0.749, 0.141)
-                        let l = (0.33 * r + 0.33 * g + 0.33 * b).clamp(0.0, 1.0);
-                        r = 0.118 + (0.984 - 0.118) * l;
-                        g = 0.106 + (0.749 - 0.106) * l;
-                        b = 0.294 + (0.141 - 0.294) * l;
-                    }
-                    _ => {}
+        }
+        m
+    };
+    let unit = amount.clamp(0.0, 1.0);
+    Some(match op {
+        "brightness" => diagonal(amount, 0.0),
+        "contrast" => diagonal(amount, 0.5 - 0.5 * amount),
+        "grayscale" => towards_identity([[0.2126, 0.7152, 0.0722]; 3], 1.0 - unit),
+        "sepia" => towards_identity(
+            [[0.393, 0.769, 0.189], [0.349, 0.686, 0.168], [0.272, 0.534, 0.131]],
+            1.0 - unit,
+        ),
+        "saturate" => towards_identity([[0.213, 0.715, 0.072]; 3], amount),
+        "hue-rotate" => {
+            let (s, c) = amount.to_radians().sin_cos();
+            let mut m = towards_identity([[0.213, 0.715, 0.072]; 3], c);
+            let turn = [[-0.213, -0.715, 0.928], [0.143, 0.140, -0.283], [-0.787, 0.715, 0.072]];
+            for (row, turn_row) in m.iter_mut().zip(turn) {
+                for (v, t) in row.iter_mut().zip(turn_row) {
+                    *v += t * s;
                 }
             }
+            m
+        }
+        _ => return None,
+    })
+}
 
-            if let Some(br) = brightness {
-                let f = if br > 3.0 { br / 100.0 } else { br };
-                r *= f;
-                g *= f;
-                b *= f;
-            }
-            if let Some(ct) = contrast {
-                let f = if ct > 3.0 { ct / 100.0 } else { ct };
-                r = (r - 0.5) * f + 0.5;
-                g = (g - 0.5) * f + 0.5;
-                b = (b - 0.5) * f + 0.5;
-            }
-            if let Some(sat) = saturate {
-                let f = if sat > 3.0 { sat / 100.0 } else { sat };
-                let l = 0.2126 * r + 0.7152 * g + 0.0722 * b;
-                r = l + (r - l) * f;
-                g = l + (g - l) * f;
-                b = l + (b - l) * f;
-            }
+/// Grey picks a colour between the two tones of the specification, #1e1b4b and #fbbf24.
+fn duotone_matrix() -> ColorMatrix {
+    let tones: [(f32, f32); 3] = [(0.118, 0.984), (0.106, 0.749), (0.294, 0.141)];
+    tones.map(|(dark, light)| {
+        let k = 0.33 * (light - dark);
+        [k, k, k, dark]
+    })
+}
 
-            let cr = r.clamp(0.0, 1.0) * af * 255.0;
-            let cg = g.clamp(0.0, 1.0) * af * 255.0;
-            let cb = b.clamp(0.0, 1.0) * af * 255.0;
-            px[0] = cr.round().clamp(0.0, 255.0) as u8;
-            px[1] = cg.round().clamp(0.0, 255.0) as u8;
-            px[2] = cb.round().clamp(0.0, 255.0) as u8;
+/// Apply `steps` one by one, each held to the visible range as a browser does.
+fn apply_color_steps(pixmap: &mut Pixmap, steps: &[ColorMatrix]) {
+    if steps.is_empty() {
+        return;
+    }
+    for px in pixmap.data_mut().as_chunks_mut::<4>().0 {
+        let alpha = px[3] as f32;
+        if alpha == 0.0 {
+            continue;
+        }
+        let mut c = [px[0] as f32 / alpha, px[1] as f32 / alpha, px[2] as f32 / alpha];
+        for m in steps {
+            c = m.map(|r| (r[0] * c[0] + r[1] * c[1] + r[2] * c[2] + r[3]).clamp(0.0, 1.0));
+        }
+        for (byte, v) in px.iter_mut().zip(c) {
+            *byte = (v * alpha + 0.5) as u8;
         }
     }
+}
 
-    if blur > 0.0 {
-        gaussian_blur(pixmap, blur * scale);
+/// Apply the image filters of section 3.8 of the specification, in its order: preset, blur,
+/// brightness, contrast, saturate, hue rotation. `backdrop` allows the `duotone` preset too.
+pub fn apply_image_filters(pixmap: &mut Pixmap, filters: &Value, scale: f32, backdrop: bool) {
+    let preset = filters.get("preset").and_then(Value::as_str);
+    if backdrop && preset == Some("duotone") {
+        apply_color_steps(pixmap, &[duotone_matrix()]);
+        return;
     }
+    let named: Vec<ColorMatrix> = preset
+        .and_then(|name| filter_presets().get(name)?.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|step| {
+            css_filter_matrix(step.get("op")?.as_str()?, step.get("amount")?.as_f64()? as f32)
+        })
+        .collect();
+    let setting = |key: &str, neutral: f64, max: f64| {
+        filters.get(key).and_then(Value::as_f64).unwrap_or(neutral).clamp(0.0, max) as f32
+    };
+    let settings: Vec<ColorMatrix> = [
+        ("brightness", "brightness", 1.0, 5.0),
+        ("contrast", "contrast", 1.0, 5.0),
+        ("saturate", "saturate", 1.0, 5.0),
+        ("hueRotate", "hue-rotate", 0.0, 360.0),
+    ]
+    .into_iter()
+    .filter_map(|(key, op, neutral, max)| {
+        let v = setting(key, neutral, max);
+        (v != neutral as f32).then(|| css_filter_matrix(op, v))?
+    })
+    .collect();
+
+    apply_color_steps(pixmap, &named);
+    gaussian_blur(pixmap, setting("blur", 0.0, 100.0) * scale);
+    apply_color_steps(pixmap, &settings);
 }
 
 #[cfg(test)]
@@ -324,6 +333,75 @@ mod tests {
                 assert!(worst <= Some(8), "sigma {sigma} from {from}: off by {worst:?}");
             }
         }
+    }
+
+    fn filtered(rgb: [u8; 3], filters: Value, backdrop: bool) -> [u8; 3] {
+        let mut pm = Pixmap::new(1, 1).expect("pixmap");
+        pm.fill(Color::from_rgba8(rgb[0], rgb[1], rgb[2], 255));
+        apply_image_filters(&mut pm, &filters, 1.0, backdrop);
+        [pm.data()[0], pm.data()[1], pm.data()[2]]
+    }
+
+    const SAMPLES: [[u8; 3]; 3] = [[180, 90, 60], [40, 120, 220], [230, 220, 190]];
+
+    /// What Chrome 2D canvas paints for the samples with each named filter.
+    const CHROME: &[(&str, [[u8; 3]; 3])] = &[
+        ("grayscale", [[107, 107, 107], [110, 110, 110], [220, 220, 220]]),
+        ("sepia", [[157, 126, 96], [128, 130, 127], [255, 254, 202]]),
+        ("high-contrast", [[228, 66, 12], [0, 119, 255], [255, 255, 215]]),
+        ("vintage", [[173, 110, 80], [84, 129, 182], [255, 255, 217]]),
+        ("cool", [[174, 96, 36], [68, 111, 251], [226, 227, 188]]),
+        ("warm", [[206, 85, 74], [5, 134, 223], [245, 224, 194]]),
+        ("faded", [[175, 107, 86], [71, 131, 205], [233, 226, 204]]),
+        ("cinema", [[199, 70, 49], [0, 120, 228], [242, 228, 192]]),
+        ("nordic", [[153, 103, 54], [90, 110, 216], [239, 243, 214]]),
+        ("sunset", [[214, 100, 93], [49, 142, 181], [255, 241, 198]]),
+        ("noir", [[84, 84, 84], [89, 89, 89], [229, 229, 229]]),
+        ("dramatic", [[233, 56, 0], [0, 113, 242], [242, 242, 208]]),
+        ("cyberpunk", [[0, 155, 71], [255, 61, 68], [193, 255, 255]]),
+        ("pastel", [[226, 98, 69], [22, 143, 233], [245, 240, 199]]),
+        ("vhs", [[174, 110, 0], [104, 103, 255], [234, 255, 198]]),
+    ];
+
+    fn close(ours: [u8; 3], theirs: [u8; 3]) -> bool {
+        ours.iter().zip(theirs).all(|(a, b)| a.abs_diff(b) <= 2)
+    }
+
+    #[test]
+    fn every_named_filter_paints_what_chrome_paints() {
+        assert_eq!(filter_presets().as_object().map(|t| t.len()), Some(CHROME.len()));
+        for (name, expected) in CHROME {
+            for (sample, theirs) in SAMPLES.into_iter().zip(*expected) {
+                let ours = filtered(sample, serde_json::json!({ "preset": name }), false);
+                assert!(close(ours, theirs), "{name} of {sample:?}: {ours:?}, Chrome {theirs:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_blurred_picture_keeps_its_settings() {
+        use serde_json::json;
+        let settings = json!({ "blur": 4, "brightness": 1.2, "contrast": 1.4 });
+        let mut pm = Pixmap::new(41, 41).expect("pixmap");
+        pm.fill(Color::from_rgba8(100, 50, 100, 255));
+        apply_image_filters(&mut pm, &settings, 1.0, false);
+        let middle = (20 * 41 + 20) * 4;
+        assert!(close([pm.data()[middle], pm.data()[middle + 1], pm.data()[middle + 2]], [117, 33, 117]));
+    }
+
+    #[test]
+    fn settings_are_factors_and_an_unknown_name_is_ignored() {
+        use serde_json::json;
+        let one = |setting: Value| filtered(SAMPLES[0], setting, false);
+        assert!(close(one(json!({ "brightness": 1.2 })), [216, 108, 72]));
+        assert!(close(one(json!({ "contrast": 1.4 })), [201, 75, 33]));
+        assert!(close(one(json!({ "saturate": 1.6 })), [224, 80, 32]));
+        assert!(close(one(json!({ "hueRotate": 27 })), [151, 102, 32]));
+        assert_eq!(filtered([100, 50, 200], json!({ "brightness": 9.0 }), false), [255, 250, 255]);
+        let neutral = json!({ "preset": "nope", "contrast": 1, "saturate": 1, "hueRotate": -20 });
+        assert_eq!(filtered([100, 50, 200], neutral, false), [100, 50, 200]);
+        assert_eq!(filtered([0, 0, 0], json!({ "preset": "duotone" }), true), [30, 27, 75]);
+        assert_eq!(filtered([0, 0, 0], json!({ "preset": "duotone" }), false), [0, 0, 0]);
     }
 
     #[test]
