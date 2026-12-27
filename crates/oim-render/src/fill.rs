@@ -13,8 +13,8 @@ use serde_json::Value;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use tiny_skia::{
-    BlendMode, FillRule, FilterQuality, GradientStop, LinearGradient, Mask, Paint, Path, Pattern, Pixmap,
-    PixmapPaint, Point, Rect, SpreadMode, Transform,
+    BlendMode, Color, FillRule, FilterQuality, GradientStop, LinearGradient, Mask, Paint, Path, Pattern, Pixmap,
+    PixmapPaint, Point, RadialGradient, Rect, SpreadMode, Transform,
 };
 
 /// The side of a tile, in canvas units, before the pattern's scale.
@@ -409,6 +409,13 @@ fn written_color(value: &Value) -> Option<&str> {
     value.as_str().or_else(|| value.get("fallback").or(value.get("value"))?.as_str())
 }
 
+/// Noise in the colour `ink` over the whole drawing.
+pub fn noise(ink: &str, frequency: &str, octaves: u8) -> String {
+    format!(
+        r#"<filter id="t" x="0" y="0" width="100%" height="100%"><feTurbulence type="fractalNoise" baseFrequency="{frequency}" numOctaves="{octaves}" stitchTiles="stitch" result="n"/><feColorMatrix in="n" type="luminanceToAlpha" result="a"/><feFlood flood-color="{ink}"/><feComposite in2="a" operator="in"/></filter><rect width="100%" height="100%" filter="url(#t)"/>"#
+    )
+}
+
 type DrawnKey = (String, u32, u32, [u32; 6]);
 
 /// The markup drawn on a pixmap of that size. The last ones are kept: a background is the same
@@ -528,6 +535,109 @@ fn paint_conic(
     Some(())
 }
 
+/// Repeat a drawing of `drawn_side` over `path`, as tiles of `side` from the corner of `at`.
+#[allow(clippy::too_many_arguments)]
+fn paint_tile(
+    pixmap: &mut Pixmap,
+    path: &Path,
+    svg: String,
+    (drawn_side, side): (f32, f32),
+    at: Transform,
+    opacity: f32,
+    transform: Transform,
+    blend: BlendMode,
+    mask: Option<&Mask>,
+) {
+    // Drawn at the size it is seen, so it is not blurred when it repeats.
+    let pixels = (side * transform.sx.hypot(transform.ky)).round().clamp(1.0, 2048.0);
+    let k = pixels / drawn_side;
+    let Some(tile) = draw(svg, pixels as u32, pixels as u32, Transform::from_scale(k, k)) else { return };
+    let k = side / pixels;
+    let paint = Paint {
+        shader: Pattern::new(
+            tile.as_ref().as_ref(),
+            SpreadMode::Repeat,
+            FilterQuality::Bilinear,
+            opacity,
+            at.pre_scale(k, k),
+        ),
+        blend_mode: blend,
+        anti_alias: true,
+        ..Paint::default()
+    };
+    pixmap.fill_path(path, &paint, FillRule::Winding, transform, mask);
+}
+
+/// Paint a drawn texture: dots, lines, rings or grain (`v2/texture-css.ts` of `@oim-media/core`).
+/// The files of the 1.x editor name them in Spanish.
+#[allow(clippy::too_many_arguments)]
+fn paint_texture(
+    pixmap: &mut Pixmap,
+    path: &Path,
+    texture: &Value,
+    colors: &ColorContext,
+    (w, h): (f32, f32),
+    transform: Transform,
+    alpha: f32,
+    blend: BlendMode,
+    mask: Option<&Mask>,
+) -> Option<()> {
+    let number = |key: &str| texture.get(key).and_then(Value::as_f64).map(|v| v as f32);
+    let ink = texture.get("color").and_then(|c| colors.resolve_str(c)).filter(|c| is_markup_color(c));
+    let ink = ink.unwrap_or("#ffffff");
+    let size = number("size").filter(|s| *s != 0.0).unwrap_or(20.0).max(2.0);
+    let thickness = |usual| number("thickness").unwrap_or(usual).max(0.5);
+    let mut tile = |figure: String, side: f32| {
+        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{side}" height="{side}">{figure}</svg>"#);
+        paint_tile(pixmap, path, svg, (side, side), Transform::identity(), alpha, transform, blend, mask);
+        Some(())
+    };
+    let drawn = crate::color::parse_css_color(ink).unwrap_or(Color::WHITE);
+    let mut color = drawn;
+    color.set_alpha(drawn.alpha() * alpha);
+    let mut clear = drawn;
+    clear.set_alpha(0.0);
+    let centre = Point::from_xy(w * 0.5, h * 0.5);
+    let shaders = match texture.get("type").and_then(Value::as_str)? {
+        "dots" | "puntos" => {
+            let (middle, r) = (size * 0.5, thickness(2.0));
+            return tile(format!(r#"<circle cx="{middle}" cy="{middle}" r="{r}" fill="{ink}"/>"#), size);
+        }
+        "grain" | "grano" => return tile(noise(ink, "0.8", 3), 128.0),
+        "rings" | "anillos" => {
+            // One unit after the ring it is gone, and the next lap begins.
+            let lap = size + 1.0;
+            let at = |radius: f32, color| GradientStop::new(radius / lap, color);
+            let from = (size - thickness(1.0)).max(0.0);
+            let stops = vec![at(0.0, clear), at(from, clear), at(from, color), at(size, color), at(lap, clear)];
+            [RadialGradient::new(centre, centre, lap, stops, SpreadMode::Repeat, Transform::identity()), None]
+        }
+        "lines" | "lineas" => {
+            let part = (thickness(1.0) / size).min(1.0);
+            let lines = |angle: f32| {
+                // The web writes 0 as 180, so that it starts at an edge that is seen.
+                let turn = angle.rem_euclid(180.0);
+                let (x, y) = if turn == 0.0 { (0.0, 1.0) } else { (turn.to_radians().sin(), -turn.to_radians().cos()) };
+                let half = (w * x.abs() + h * y.abs()) * 0.5;
+                let from = Point::from_xy(centre.x - x * half, centre.y - y * half);
+                let to = Point::from_xy(from.x + x * size, from.y + y * size);
+                let stops = [(0.0, color), (part, color), (part, clear), (1.0, clear)];
+                let stops = stops.map(|(at, color)| GradientStop::new(at, color)).to_vec();
+                LinearGradient::new(from, to, stops, SpreadMode::Repeat, Transform::identity())
+            };
+            let angle = number("angle").unwrap_or(0.0);
+            let crossed = texture.get("crossed").and_then(Value::as_bool) == Some(true);
+            [lines(angle), crossed.then(|| lines(angle + 90.0)).flatten()]
+        }
+        _ => return None,
+    };
+    for shader in shaders.into_iter().flatten() {
+        let paint = Paint { shader, blend_mode: blend, anti_alias: true, ..Paint::default() };
+        pixmap.fill_path(path, &paint, FillRule::Winding, transform, mask);
+    }
+    Some(())
+}
+
 /// Paint one fill of a layer or of the canvas, except a picture, inside `path` (and `mask`).
 #[allow(clippy::too_many_arguments)]
 pub fn paint_fill(
@@ -548,30 +658,19 @@ pub fn paint_fill(
         Some("pattern") => {
             let Some(pat) = fill.get("pattern") else { return };
             let (svg, drawn_side, side) = pattern_svg(pat, colors);
-            // Drawn at the size it is seen, so it is not blurred when it repeats.
-            let seen = side as f32 * transform.sx.hypot(transform.ky);
-            let pixels = seen.round().clamp(1.0, 2048.0);
-            let k = pixels / drawn_side as f32;
-            let at = Transform::from_scale(k, k);
-            let Some(tile) = draw(svg, pixels as u32, pixels as u32, at) else { return };
             let ((right, down), zoom, fade) = pattern_at(fill, time_ms);
             // A lap goes one tile of 160 units, also when the drawing spreads over several.
             let step = TILE * pat.get("scale").and_then(Value::as_f64).filter(|s| *s > 0.0).unwrap_or(1.0);
             let gone = |tiles: f64| (tiles * step).rem_euclid(side) as f32;
-            let k = (side * zoom) as f32 / pixels;
-            let paint = Paint {
-                shader: Pattern::new(
-                    tile.as_ref().as_ref(),
-                    SpreadMode::Repeat,
-                    FilterQuality::Bilinear,
-                    alpha * fade as f32,
-                    Transform::from_translate(gone(right), gone(down)).pre_scale(k, k),
-                ),
-                blend_mode: blend,
-                anti_alias: true,
-                ..Paint::default()
-            };
-            pixmap.fill_path(path, &paint, FillRule::Winding, transform, mask);
+            let at = Transform::from_translate(gone(right), gone(down)).pre_scale(zoom as f32, zoom as f32);
+            let sides = (drawn_side as f32, side as f32);
+            paint_tile(pixmap, path, svg, sides, at, alpha * fade as f32, transform, blend, mask);
+        }
+        Some("texture") => {
+            let alpha = if fill.get("opacity").is_some() { alpha } else { 0.2 * alpha };
+            if let Some(texture) = fill.get("texture") {
+                paint_texture(pixmap, path, texture, colors, (w, h), transform, alpha, blend, mask);
+            }
         }
         Some("generative") => {
             let Some(config) = fill.get("generative") else { return };
@@ -613,6 +712,71 @@ pub fn painting_order<'a>(fills: &'a [Value], resources: Option<&'a Value>) -> V
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Where a texture on a box of 100 x 80 leaves ink of half alpha or more.
+    fn texture(texture: Value) -> Vec<(u32, u32)> {
+        let colors = ColorContext::from_document(&Value::Null, None);
+        let mut pixmap = Pixmap::new(120, 120).unwrap();
+        let path = tiny_skia::PathBuilder::from_rect(Rect::from_xywh(0.0, 0.0, 100.0, 80.0).unwrap());
+        let fill = json!({ "kind": "texture", "opacity": 1, "texture": texture });
+        paint_fill(&mut pixmap, &path, &fill, &colors, (100.0, 80.0), Transform::identity(), 1.0, BlendMode::SourceOver, None, None);
+        let inked = pixmap.pixels().iter().enumerate().filter(|(_, p)| p.alpha() > 127);
+        inked.map(|(i, _)| (i as u32 % 120, i as u32 / 120)).collect()
+    }
+
+    #[test]
+    fn a_texture_of_lines_goes_from_edge_to_edge() {
+        // Each tenth row from the top, two units tall.
+        let rows = texture(json!({ "type": "lines", "size": 10, "thickness": 2 }));
+        let expected: Vec<_> = (0..80).filter(|y| y % 10 < 2).flat_map(|y| (0..100).map(move |x| (x, y))).collect();
+        assert_eq!(rows, expected);
+        assert_eq!(rows, texture(json!({ "type": "lineas", "size": 10, "thickness": 2, "angle": 180 })));
+        // At 90 degrees the first is at the left.
+        let columns = texture(json!({ "type": "lines", "size": 10, "thickness": 2, "angle": 90 }));
+        assert!(columns.iter().all(|(x, _)| x % 10 < 2) && columns.len() == 20 * 80);
+        assert_eq!(columns, texture(json!({ "type": "lines", "size": 10, "thickness": 2, "angle": 270 })));
+        let both = texture(json!({ "type": "lines", "size": 10, "thickness": 2, "crossed": true }));
+        assert_eq!(both.len(), rows.len() + columns.len() - 16 * 20);
+        // At 45 degrees they begin in the corner of the lower left.
+        let slanted = texture(json!({ "type": "lines", "size": 10, "thickness": 3, "angle": 45 }));
+        assert!(slanted.contains(&(1, 78)) && !slanted.contains(&(5, 74)));
+    }
+
+    #[test]
+    fn a_texture_of_dots_or_rings_is_placed_as_on_the_web() {
+        // Each dot in the middle of its tile.
+        let dots = texture(json!({ "type": "puntos", "size": 20, "thickness": 4 }));
+        assert!(dots.contains(&(10, 10)) && dots.contains(&(90, 70)) && !dots.contains(&(0, 0)));
+        assert!((20 * 48..20 * 54).contains(&dots.len()), "{}", dots.len());
+        // The rings, around the middle of the box; a lap is one unit more than the size.
+        let rings = texture(json!({ "type": "rings", "size": 20, "thickness": 3 }));
+        let right: Vec<_> = rings.iter().filter(|(x, y)| *y == 40 && *x >= 50).map(|(x, _)| x - 50).collect();
+        assert_eq!(right, [17, 18, 19, 38, 39, 40]);
+        // Without a thickness, dots of radius 2 and rings of 1, each 20 units.
+        assert_eq!(texture(json!({ "type": "dots" })), texture(json!({ "type": "dots", "size": 20, "thickness": 2 })));
+        assert_eq!(texture(json!({ "type": "anillos" })), texture(json!({ "type": "rings", "size": 20, "thickness": 1 })));
+        assert!(!texture(json!({ "type": "grain", "color": "#ffffff" })).is_empty());
+        assert!(texture(json!({ "type": "waves" })).is_empty());
+    }
+
+    #[test]
+    fn a_texture_has_its_colour_and_its_usual_opacity() {
+        let colors = ColorContext::from_document(&Value::Null, None);
+        let path = tiny_skia::PathBuilder::from_rect(Rect::from_xywh(0.0, 0.0, 20.0, 20.0).unwrap());
+        for kind in ["lines", "dots"] {
+            let first = |fill: Value| {
+                let mut pixmap = Pixmap::new(20, 20).unwrap();
+                paint_fill(&mut pixmap, &path, &fill, &colors, (20.0, 20.0), Transform::identity(), 1.0, BlendMode::SourceOver, None, None);
+                let p = pixmap.pixels().iter().max_by_key(|p| p.alpha()).copied().unwrap();
+                (p.red(), p.green(), p.alpha())
+            };
+            let texture = json!({ "type": kind, "size": 20, "thickness": 5, "color": "#ff0000" });
+            assert_eq!(first(json!({ "kind": "texture", "texture": texture })), (51, 0, 51));
+            assert_eq!(first(json!({ "kind": "texture", "opacity": 0.6, "texture": texture })), (153, 0, 153));
+            let unsafe_ink = json!({ "type": kind, "thickness": 5, "color": "\"/><rect/>" });
+            assert_eq!(first(json!({ "kind": "texture", "opacity": 1, "texture": unsafe_ink })), (255, 255, 255));
+        }
+    }
 
     #[test]
     fn places_the_figures_where_the_cases_shared_with_the_other_players_say() {
