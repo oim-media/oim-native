@@ -108,7 +108,7 @@ three that do not (`text-decorations`, `svg-path-dash`, `svg-path-dash-zero`) ar
 
 - Offline **ECDSA P-256 signature** & **image seal** verification (via `oim-media`): an altered file is refused, and an unsigned one shows only its picture, none of its layers
 - **Base image** (`oim:base`), `document.resources` references, and embedded **PNG / JPEG / WebP** layers (`cover`, `contain`, `fill`, `flipX`/`flipY`, `letterbox`)
-- **Multilingual text** with embedded **WOFF 1.0 / TTF / OTF** fonts, per-language scalar font sizes, gradient fills, 3D extrusion, inline `{mark}` spans, highlights, and decorations
+- **Multilingual text** with embedded **WOFF / WOFF2 / TTF / OTF** fonts (a bold or italic the font lacks is faked, as browsers do), per-language scalar font sizes, gradient fills, 3D extrusion, inline `{mark}` spans, highlights, and decorations
 - **All 22 canonical preset shapes** (`burst`, `star`, `cloud`, `arch`, `heart`, `pill`, `bubble`, etc.), rounded rects, ellipses, linear/radial gradients + named presets, strokes, blend modes, and SVG paths (`resvg`)
 - **The 27 generated backgrounds** and the **patterns** of the specification, stored tiles included. Figures of a pattern written with letters or an emoji are not drawn, and patterns do not move yet
 - **Masks** (`window` and `cutout`), **palettes / modes** (`light`, `dark`, variable bindings)

@@ -1,0 +1,3 @@
+`fraunces.woff2` and `fraunces.ttf`: a subset of Fraunces (SIL Open Font License 1.1) that the editor
+embedded in a `.oim`, and the same font decoded by fontTools 4.68.0.
+The `.json` cases come from `@oim-media/spec` and `@oim-media/core`.

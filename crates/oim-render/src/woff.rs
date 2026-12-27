@@ -1,10 +1,38 @@
 // Copyright (c) 2026 Xue Studios LLC
 // SPDX-License-Identifier: Apache-2.0
 
+use base64::Engine as _;
 use flate2::read::ZlibDecoder;
+use serde_json::Value;
 use std::io::Read;
 
-/// Convert a WOFF 1.0 font buffer into a raw SFNT (TTF/OTF) font buffer for `cosmic-text`/`fontdb`.
+/// The fonts of a document as SFNT, each with the family it declares.
+pub fn embedded_fonts(meta: &Value) -> Vec<(&str, Vec<u8>)> {
+    let fonts = meta.get("fonts").and_then(Value::as_array).into_iter().flatten();
+    fonts
+        .filter_map(|font| {
+            let data = font.get("data")?.as_str()?.trim();
+            let raw = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
+            Some((font.get("family")?.as_str()?, decode_font_to_sfnt(&raw)?))
+        })
+        .collect()
+}
+
+/// Add the document's fonts to a `fontdb::Database` in place of the installed ones of the same
+/// family, as `@font-face` does. A macro because the two text engines use different `fontdb` versions.
+macro_rules! load_embedded_fonts {
+    ($db:expr, $meta:expr) => {
+        let fonts = crate::woff::embedded_fonts($meta);
+        let same = |name: &str| fonts.iter().any(|(family, _)| family.eq_ignore_ascii_case(name));
+        let installed: Vec<_> =
+            $db.faces().filter(|f| f.families.iter().any(|(n, _)| same(n))).map(|f| f.id).collect();
+        installed.into_iter().for_each(|id| $db.remove_face(id));
+        fonts.into_iter().for_each(|(_, sfnt)| $db.load_font_data(sfnt));
+    };
+}
+pub(crate) use load_embedded_fonts;
+
+/// Convert a WOFF or WOFF2 font buffer into a raw SFNT (TTF/OTF) font buffer for `cosmic-text`/`fontdb`.
 /// If the input is already TTF/OTF, returns it unchanged. Returns `None` on unsupported/corrupt input.
 pub fn decode_font_to_sfnt(data: &[u8]) -> Option<Vec<u8>> {
     if data.len() < 12 {
@@ -14,6 +42,10 @@ pub fn decode_font_to_sfnt(data: &[u8]) -> Option<Vec<u8>> {
     // Already TrueType / OpenType SFNT
     if sig == b"\x00\x01\x00\x00" || sig == b"OTTO" || sig == b"true" {
         return Some(data.to_vec());
+    }
+    if sig == b"wOF2" {
+        // It refuses fonts that say, or turn out, to be huge.
+        return wuff::decompress_woff2(data).ok();
     }
     // WOFF 1.0 magic "wOFF"
     if sig != b"wOFF" || data.len() < 44 {
@@ -97,4 +129,53 @@ pub fn decode_font_to_sfnt(data: &[u8]) -> Option<Vec<u8>> {
     }
 
     Some(out)
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use cosmic_text::fontdb::Database;
+    use serde_json::json;
+
+    const WOFF2: &[u8] = include_bytes!("../tests/data/fraunces.woff2");
+    const TTF: &[u8] = include_bytes!("../tests/data/fraunces.ttf");
+
+    fn tables(sfnt: &[u8]) -> Vec<(&[u8], &[u8])> {
+        let count = u16::from_be_bytes([sfnt[4], sfnt[5]]) as usize;
+        let int = |at: usize| u32::from_be_bytes(sfnt[at..at + 4].try_into().unwrap()) as usize;
+        let mut out: Vec<_> = (0..count)
+            .map(|i| 12 + i * 16)
+            .map(|r| (&sfnt[r..r + 4], &sfnt[int(r + 8)..int(r + 8) + int(r + 12)]))
+            .collect();
+        out.sort();
+        out
+    }
+
+    #[test]
+    fn woff2_gives_the_tables_of_the_font() {
+        let decoded = decode_font_to_sfnt(WOFF2).unwrap();
+        let (got, want) = (tables(&decoded), tables(TTF));
+        assert_eq!(got.len(), want.len());
+        for ((tag, got), (_, want)) in got.iter().zip(&want) {
+            // The outlines may be packed another way, and `head` holds a checksum of the file.
+            if ![b"glyf", b"loca", b"head"].map(|t| &t[..]).contains(tag) {
+                assert!(got == want, "{}", String::from_utf8_lossy(tag));
+            }
+        }
+        assert_eq!(decode_font_to_sfnt(&WOFF2[..WOFF2.len() / 2]), None);
+    }
+
+    #[test]
+    fn a_font_of_the_document_takes_the_place_of_the_installed_one() {
+        let mut db = Database::new();
+        db.load_font_data(TTF.to_vec());
+        let installed = db.faces().next().unwrap().id;
+        let family = db.faces().next().unwrap().families[0].0.clone();
+        let data = base64::engine::general_purpose::STANDARD.encode(WOFF2);
+        let document = json!({ "fonts": [{ "family": family, "data": data }] });
+        load_embedded_fonts!(db, &document);
+        assert_eq!(db.len(), 1);
+        assert!(db.face(installed).is_none());
+    }
 }
