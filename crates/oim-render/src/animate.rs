@@ -30,8 +30,9 @@ impl Default for AnimValues {
     }
 }
 
-/// Evaluate all `load` / `loop` keyframe tracks on `layer` at `time_ms`.
-pub fn evaluate_layer_animation(layer: &Value, time_ms: f64) -> AnimValues {
+/// Evaluate all `load` / `loop` keyframe tracks on `layer` at `time_ms`. Without a time they are
+/// at rest, as in the web player: a loop where it is most visible, anything else at its end.
+pub fn evaluate_layer_animation(layer: &Value, time_ms: Option<f64>) -> AnimValues {
     let mut out = AnimValues::default();
     let Some(anims) = layer.get("animations").and_then(Value::as_array) else {
         return out;
@@ -46,18 +47,16 @@ pub fn evaluate_layer_animation(layer: &Value, time_ms: f64) -> AnimValues {
         if duration <= 0.0 {
             continue;
         }
-        let delay = anim.get("delay").and_then(Value::as_f64).unwrap_or(0.0);
-        let elapsed = time_ms - delay;
-        let norm_t = if elapsed < 0.0 {
-            0.0
-        } else if on == "loop" {
-            (elapsed % duration) / duration
-        } else {
-            (elapsed / duration).clamp(0.0, 1.0)
-        };
-
         let Some(tracks) = anim.get("tracks").and_then(Value::as_array) else {
             continue;
+        };
+        let forever = anim.get("repeat").and_then(Value::as_str).map_or(on == "loop", |r| r == "forever");
+        let delay = anim.get("delay").and_then(Value::as_f64).unwrap_or(0.0);
+        let norm_t = match time_ms.map(|t| (t - delay).max(0.0) / duration) {
+            Some(t) if forever => t % 1.0,
+            Some(t) => t.min(1.0),
+            None if forever => most_visible(tracks),
+            None => 1.0,
         };
         for track in tracks {
             let Some(prop) = track.get("property").and_then(Value::as_str) else {
@@ -87,6 +86,16 @@ pub fn evaluate_layer_animation(layer: &Value, time_ms: f64) -> AnimValues {
     }
 
     out
+}
+
+/// Where in its run (0..1) a loop is first at full opacity, or nearest to it; its start without opacity.
+fn most_visible(tracks: &[Value]) -> f64 {
+    let opacity = tracks.iter().find(|t| t.get("property").and_then(Value::as_str) == Some("opacity"));
+    let keyframes = opacity.and_then(|t| t.get("keyframes")).and_then(Value::as_array);
+    let away = |k: &Value| Some(((1.0 - k.get("v")?.as_f64()?).abs(), k.get("t")?.as_f64()?));
+    let nearest = keyframes.into_iter().flatten().filter_map(away).min_by(|a, b| a.0.total_cmp(&b.0));
+    // The end of a loop is its start.
+    nearest.map_or(0.0, |(_, t)| t % 1.0)
 }
 
 fn sample_track(kfs: &[Value], t: f64) -> Option<f64> {
@@ -237,9 +246,39 @@ pub fn has_animations(layers: &[Value], resources: Option<&Value>) -> bool {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn without_a_time_an_animation_is_at_rest() {
+        let layer = |on: &str, extras: Value, opacity: [f64; 3]| {
+            let [a, b, c] = opacity;
+            let mut anim = json!({ "on": on, "duration": 1000, "tracks": [
+                { "property": "x", "keyframes": [{ "t": 0.0, "v": 10.0 }, { "t": 0.4, "v": 20.0 }, { "t": 1.0, "v": 30.0 }] },
+                { "property": "opacity", "keyframes": [{ "t": 0.0, "v": a }, { "t": 0.4, "v": b }, { "t": 1.0, "v": c }] },
+            ] });
+            anim.as_object_mut().unwrap().extend(extras.as_object().unwrap().clone());
+            json!({ "animations": [anim] })
+        };
+        let x = |layer: &Value| evaluate_layer_animation(layer, None).dx;
+        // A loop, where it is first nearest to full opacity; more than full is further.
+        assert_eq!(x(&layer("loop", json!({}), [0.0, 1.0, 1.0])), 20.0);
+        assert_eq!(x(&layer("loop", json!({}), [0.9, 1.4, 0.0])), 10.0);
+        assert_eq!(x(&layer("load", json!({ "repeat": "forever" }), [0.0, 1.0, 1.0])), 20.0);
+        // The end of a loop is its start.
+        assert_eq!(x(&layer("loop", json!({}), [0.0, 0.5, 1.0])), 10.0);
+        // An entrance has ended; a loop with no opacity has not begun.
+        assert_eq!(x(&layer("load", json!({}), [0.0, 1.0, 1.0])), 30.0);
+        let mut plain = layer("loop", json!({}), [0.0, 1.0, 1.0]);
+        plain["animations"][0]["tracks"].as_array_mut().unwrap().pop();
+        assert_eq!(x(&plain), 10.0);
+        // With a time, `forever` goes round and an entrance stays at its end.
+        let at = |on: &str, extras: Value| evaluate_layer_animation(&layer(on, extras, [1.0; 3]), Some(1400.0)).dx;
+        assert_eq!(at("load", json!({ "repeat": "forever" })), 20.0);
+        assert_eq!(at("load", json!({})), 30.0);
+    }
 
     #[test]
     fn evaluates_loop_rotation_and_opacity_tracks() {
@@ -254,7 +293,7 @@ mod tests {
                 ]
             }]
         });
-        let mid = evaluate_layer_animation(&layer, 500.0);
+        let mid = evaluate_layer_animation(&layer, Some(500.0));
         assert!((mid.rotation_deg - 180.0).abs() < 1e-2);
         assert!((mid.opacity.unwrap_or(0.0) - 0.6).abs() < 1e-2);
     }

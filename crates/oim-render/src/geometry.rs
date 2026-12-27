@@ -26,8 +26,8 @@ pub fn build_shape_path(geom: &Value, corners: Option<&Value>, w: f32, h: f32) -
         "ellipse" => ellipse_path(w * 0.5, h * 0.5, w * 0.5, h * 0.5),
         "line" => {
             let mut pb = PathBuilder::new();
-            pb.move_to(w * 0.05, h * 0.5);
-            pb.line_to(w * 0.95, h * 0.5);
+            pb.move_to(0.0, h * 0.5);
+            pb.line_to(w, h * 0.5);
             pb.finish()
         }
         "polygon" => {
@@ -51,33 +51,52 @@ pub fn build_shape_path(geom: &Value, corners: Option<&Value>, w: f32, h: f32) -
                     let r = (w.min(h) * 0.5).max(0.0);
                     rounded_rect_path(0.0, 0.0, w, h, [r, r, r, r])
                 }
-                _ => build_preset_polygon(name, w, h).or_else(|| {
-                    if preset_svg_path(name).is_some() {
-                        None
-                    } else {
-                        let radii = parse_corners(corners, w, h);
-                        rounded_rect_path(0.0, 0.0, w, h, radii)
-                    }
-                }),
+                _ => build_preset_polygon(name, w, h)
+                    .or_else(|| build_preset_curve(name, w, h))
+                    .or_else(|| rounded_rect_path(0.0, 0.0, w, h, parse_corners(corners, w, h))),
             }
         }
         _ => None,
     }
 }
 
+/// The path of a layer's figure. The outline of a preset, an ellipse or a line is half its stroke inside
+/// the box, so the whole stroke is in it; the one of a rectangle is the box.
+pub fn build_layer_path(geom: &Value, layer: &Value, w: f32, h: f32) -> Option<Path> {
+    let text = |key| geom.get(key).and_then(Value::as_str);
+    let drawn = matches!(text("kind"), Some("line" | "ellipse" | "preset")) && text("name") != Some("rect");
+    let mut strokes = layer.get("strokes").and_then(Value::as_array).into_iter().flatten();
+    let centred = strokes.find(|s| s.get("align").is_none() && s.get("paint").is_some_and(|p| p.get("value").is_some()));
+    let width = centred.and_then(|s| s.get("width")).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+    let inset = if drawn { (width * 0.5).clamp(0.0, w.min(h).max(0.0) * 0.25) } else { 0.0 };
+    build_shape_path(geom, layer.get("corners"), w - inset * 2.0, h - inset * 2.0)?
+        .transform(Transform::from_translate(inset, inset))
+}
+
+/// A curved preset stretched to `(0..w, 0..h)`.
+fn build_preset_curve(name: &str, w: f32, h: f32) -> Option<Path> {
+    let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg"><path d="{}"/></svg>"#, preset_svg_path(name)?);
+    let tree = resvg::usvg::Tree::from_str(&svg, &resvg::usvg::Options::default()).ok()?;
+    let resvg::usvg::Node::Path(path) = tree.root().children().first()? else {
+        return None;
+    };
+    let path = path.data().clone();
+    let b = path.compute_tight_bounds()?;
+    let fit = Transform::from_scale(w / b.width().max(1e-4), h / b.height().max(1e-4));
+    path.transform(fit.pre_translate(-b.left(), -b.top()))
+}
+
 /// Canonical SVG path strings (viewBox 0 0 100 100) from `@oim-media/core/src/geoShapes.ts`.
-pub fn preset_svg_path(name: &str) -> Option<(&'static str, bool)> {
+fn preset_svg_path(name: &str) -> Option<&'static str> {
     match name {
-        "heart" => Some(("M 50,88 C 10,60 -5,30 15,12 C 30,-2 50,5 50,25 C 50,5 70,-2 85,12 C 105,30 90,60 50,88 Z", true)),
-        "blob" => Some(("M 50,10 C 75,10 92,25 90,50 C 88,75 75,90 50,90 C 25,90 10,75 10,50 C 10,25 25,10 50,10 Z", true)),
-        "scribble" => Some(("M 5,80 Q 25,65 50,75 T 95,70 Q 75,85 50,82 T 5,88", false)),
-        "pill" | "capsule" => Some(("M 30,25 L 70,25 C 83.8,25 95,36.2 95,50 C 95,63.8 83.8,75 70,75 L 30,75 C 16.2,75 5,63.8 5,50 C 5,36.2 16.2,25 30,25 Z", true)),
-        "moon" => Some(("M 50,5 C 25.15,5 5,25.15 5,50 C 5,74.85 25.15,95 50,95 C 30,80 30,20 50,5 Z", true)),
-        "cloud" => Some(("M 25,85 C 8,85 5,62 22,58 C 14,40 35,32 45,42 C 48,22 75,20 78,42 C 96,40 97,66 80,68 C 80,78 78,85 68,85 Z", true)),
-        "drop" => Some(("M 50,5 C 62,25 80,45 80,65 C 80,81.5 66.5,95 50,95 C 33.5,95 20,81.5 20,65 C 20,45 38,25 50,5 Z", true)),
-        "bubble" => Some(("M 20,5 L 80,5 C 88.3,5 95,11.7 95,20 L 95,57 C 95,65.3 88.3,72 80,72 L 42,72 L 22,93 L 28,72 L 20,72 C 11.7,72 5,65.3 5,57 L 5,20 C 5,11.7 11.7,5 20,5 Z", true)),
-        "flower" => Some(("M 65.6,41.0 C 85.5,35.7 97.5,39.9 95.0,50.0 C 97.5,60.1 85.5,64.3 65.6,59.0 C 80.1,73.5 82.5,86.1 72.5,89.0 C 65.0,96.2 55.3,87.9 50.0,68.0 C 44.7,87.9 35.0,96.2 27.5,89.0 C 17.5,86.1 19.9,73.5 34.4,59.0 C 14.5,64.3 2.5,60.1 5.0,50.0 C 2.5,39.9 14.5,35.7 34.4,41.0 C 19.9,26.5 17.5,13.9 27.5,11.0 C 35.0,3.8 44.7,12.1 50.0,32.0 C 55.3,12.1 65.0,3.8 72.5,11.0 C 82.5,13.9 80.1,26.5 65.6,41.0 Z", true)),
-        "arch" => Some(("M 5,95 L 5,50 C 5,25.15 25.15,5 50,5 C 74.85,5 95,25.15 95,50 L 95,95 Z", true)),
+        "heart" => Some("M 50,88 C 10,60 -5,30 15,12 C 30,-2 50,5 50,25 C 50,5 70,-2 85,12 C 105,30 90,60 50,88 Z"),
+        "blob" => Some("M 50,10 C 75,10 92,25 90,50 C 88,75 75,90 50,90 C 25,90 10,75 10,50 C 10,25 25,10 50,10 Z"),
+        "scribble" => Some("M 5,80 Q 25,65 50,75 T 95,70 Q 75,85 50,82 T 5,88"),
+        "moon" => Some("M 50,5 C 25.15,5 5,25.15 5,50 C 5,74.85 25.15,95 50,95 C 30,80 30,20 50,5 Z"),
+        "cloud" => Some("M 25,85 C 8,85 5,62 22,58 C 14,40 35,32 45,42 C 48,22 75,20 78,42 C 96,40 97,66 80,68 C 80,78 78,85 68,85 Z"),
+        "drop" => Some("M 50,5 C 62,25 80,45 80,65 C 80,81.5 66.5,95 50,95 C 33.5,95 20,81.5 20,65 C 20,45 38,25 50,5 Z"),
+        "bubble" => Some("M 20,5 L 80,5 C 88.3,5 95,11.7 95,20 L 95,57 C 95,65.3 88.3,72 80,72 L 42,72 L 22,93 L 28,72 L 20,72 C 11.7,72 5,65.3 5,57 L 5,20 C 5,11.7 11.7,5 20,5 Z"),
+        "flower" => Some("M 65.6,41.0 C 85.5,35.7 97.5,39.9 95.0,50.0 C 97.5,60.1 85.5,64.3 65.6,59.0 C 80.1,73.5 82.5,86.1 72.5,89.0 C 65.0,96.2 55.3,87.9 50.0,68.0 C 44.7,87.9 35.0,96.2 27.5,89.0 C 17.5,86.1 19.9,73.5 34.4,59.0 C 14.5,64.3 2.5,60.1 5.0,50.0 C 2.5,39.9 14.5,35.7 34.4,41.0 C 19.9,26.5 17.5,13.9 27.5,11.0 C 35.0,3.8 44.7,12.1 50.0,32.0 C 55.3,12.1 65.0,3.8 72.5,11.0 C 82.5,13.9 80.1,26.5 65.6,41.0 Z"),
         _ => None,
     }
 }
@@ -352,25 +371,8 @@ pub fn build_geometry_mask(
         return Some(mask);
     }
 
-    // Curved preset (`cloud`, `heart`, etc.) or single-path SVG silhouette (`marco-svg`)
+    // Single-path SVG silhouette (`marco-svg`)
     let svg_doc = match geom.get("kind").and_then(Value::as_str) {
-        Some("preset") => {
-            let name = geom.get("name").and_then(Value::as_str)?;
-            let (d, _) = preset_svg_path(name)?;
-            // Compute tight bounding box of the canonical 0..100 path and normalize to fill 0..w, 0..h
-            let probe = format!(
-                r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><path d="{d}" fill="#ffffff"/></svg>"##
-            );
-            let probe_tree = resvg::usvg::Tree::from_str(&probe, &resvg::usvg::Options::default()).ok()?;
-            let bb = probe_tree.root().bounding_box();
-            format!(
-                r##"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="{} {} {} {}" preserveAspectRatio="none"><path d="{d}" fill="#ffffff"/></svg>"##,
-                bb.left(),
-                bb.top(),
-                bb.width().max(1e-4),
-                bb.height().max(1e-4)
-            )
-        }
         Some("paths") => {
             let paths = geom.get("paths").and_then(Value::as_array)?;
             let first = paths.first()?;
@@ -411,7 +413,7 @@ pub fn build_geometry_mask(
     Some(Mask::from_pixmap(tmp.as_ref(), tiny_skia::MaskType::Alpha))
 }
 
-/// Paint any shape layer (including curved presets & single-path frames with image/gradient/color fills).
+/// Paint a single-path frame (`marco-svg`) with image/gradient/color fills.
 #[allow(clippy::too_many_arguments)]
 pub fn paint_shape_masked(
     pixmap: &mut Pixmap,
@@ -456,65 +458,6 @@ pub fn paint_shape_masked(
             ..PixmapPaint::default()
         };
         pixmap.draw_pixmap(0, 0, tmp.as_ref(), &pp, Transform::identity(), Some(&mask));
-    }
-
-    // Strokes on curved presets via SVG
-    if geom.get("kind").and_then(Value::as_str) == Some("preset")
-        && let Some(name) = geom.get("name").and_then(Value::as_str)
-        && preset_svg_path(name).is_some()
-        && layer.get("strokes").and_then(Value::as_array).is_some_and(|s| !s.is_empty())
-    {
-        render_preset_stroke_svg(pixmap, name, layer, colors, w, h, transform, layer_opacity);
-    }
-}
-
-#[allow(clippy::too_many_arguments)]
-fn render_preset_stroke_svg(
-    pixmap: &mut Pixmap,
-    name: &str,
-    layer: &Value,
-    colors: &ColorContext,
-    w: f32,
-    h: f32,
-    transform: Transform,
-    layer_opacity: f32,
-) {
-    let Some((d, _)) = preset_svg_path(name) else {
-        return;
-    };
-    let Some(strokes) = layer.get("strokes").and_then(Value::as_array) else {
-        return;
-    };
-    for st in strokes {
-        let Some(sc) = st
-            .get("paint")
-            .and_then(|p| p.get("value"))
-            .and_then(|v| colors.resolve_str(v))
-        else {
-            continue;
-        };
-        let sw = st.get("width").and_then(Value::as_f64).unwrap_or(0.0);
-        if sw <= 0.0 {
-            continue;
-        }
-        let probe = format!(
-            r##"<svg xmlns="http://www.w3.org/2000/svg" width="100" height="100" viewBox="0 0 100 100"><path d="{d}" fill="#ffffff"/></svg>"##
-        );
-        let (vx, vy, vw, vh) = resvg::usvg::Tree::from_str(&probe, &resvg::usvg::Options::default())
-            .map(|t| {
-                let bb = t.root().bounding_box();
-                (bb.left(), bb.top(), bb.width().max(1e-4), bb.height().max(1e-4))
-            })
-            .unwrap_or((0.0, 0.0, 100.0, 100.0));
-        let svg = format!(
-            r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="{vx} {vy} {vw} {vh}" preserveAspectRatio="none" opacity="{layer_opacity}"><path d="{d}" fill="none" stroke="{}" stroke-width="{sw}" vector-effect="non-scaling-stroke" stroke-linejoin="round"/></svg>"#,
-            escape_attr(sc)
-        );
-        let opt = resvg::usvg::Options::default();
-        if let Ok(tree) = resvg::usvg::Tree::from_str(&svg, &opt) {
-            let mut pmut = pixmap.as_mut();
-            resvg::render(&tree, transform, &mut pmut);
-        }
     }
 }
 
@@ -610,30 +553,26 @@ pub fn apply_mask_layer(
     }
 
     // Draw stroke around the window outline (unclipped)
-    if let Some(path) = build_mask_outline_path(geom, layer.get("corners"), w, h) {
-        if let Some(strokes) = layer.get("strokes").and_then(Value::as_array) {
-            for st in strokes {
-                let width = st.get("width").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                if width <= 0.0 {
-                    continue;
-                }
-                if let Some(paint_val) = st.get("paint")
-                    && let Some(paint) = build_paint(paint_val, colors, w, h, layer_opacity)
-                {
-                    let stroke = Stroke {
-                        width,
-                        line_cap: LineCap::Round,
-                        line_join: LineJoin::Round,
-                        ..Stroke::default()
-                    };
-                    pixmap.stroke_path(&path, &paint, &stroke, layer_tf, None);
-                }
+    if let Some(path) = build_mask_outline_path(geom, layer.get("corners"), w, h)
+        && let Some(strokes) = layer.get("strokes").and_then(Value::as_array)
+    {
+        for st in strokes {
+            let width = st.get("width").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+            if width <= 0.0 {
+                continue;
+            }
+            if let Some(paint_val) = st.get("paint")
+                && let Some(paint) = build_paint(paint_val, colors, w, h, layer_opacity)
+            {
+                let stroke = Stroke {
+                    width,
+                    line_cap: LineCap::Round,
+                    line_join: LineJoin::Round,
+                    ..Stroke::default()
+                };
+                pixmap.stroke_path(&path, &paint, &stroke, layer_tf, None);
             }
         }
-    } else if geom.get("kind").and_then(Value::as_str) == Some("preset")
-        && let Some(name) = geom.get("name").and_then(Value::as_str)
-    {
-        render_preset_stroke_svg(pixmap, name, layer, colors, w, h, layer_tf, layer_opacity);
     }
 }
 
@@ -935,6 +874,45 @@ fn escape_attr(s: &str) -> String {
 #[allow(clippy::expect_used)]
 mod tests {
     use super::*;
+    use serde_json::json;
+
+    #[test]
+    fn a_figure_keeps_its_stroke_in_the_box() {
+        let bounds = |geometry: Value, layer: Value| {
+            let b = build_layer_path(&geometry, &layer, 200.0, 100.0).expect("path").compute_tight_bounds().expect("bounds");
+            [b.left(), b.top(), b.right(), b.bottom()].map(|v| (v * 10.0).round() / 10.0)
+        };
+        let preset = |name: &str| json!({ "kind": "preset", "name": name });
+        let stroked = |width: f64| json!({ "strokes": [{ "width": width, "paint": { "kind": "color", "value": "#ffffff" } }] });
+        let line = json!({ "kind": "line" });
+        assert_eq!(bounds(line.clone(), json!({})), [0.0, 50.0, 200.0, 50.0]);
+        assert_eq!(bounds(line, stroked(4.0)), [2.0, 50.0, 198.0, 50.0]);
+        for figure in ["blob", "heart", "burst", "arch"].map(preset).into_iter().chain([json!({ "kind": "ellipse" })]) {
+            assert_eq!(bounds(figure.clone(), json!({})), [0.0, 0.0, 200.0, 100.0], "{figure}");
+            assert_eq!(bounds(figure.clone(), stroked(8.0)), [4.0, 4.0, 196.0, 96.0], "{figure}");
+            // At most a quarter of the short side.
+            assert_eq!(bounds(figure.clone(), stroked(90.0)), [25.0, 25.0, 175.0, 75.0], "{figure}");
+            let mut aligned = stroked(8.0);
+            aligned["strokes"][0]["align"] = json!("outside");
+            assert_eq!(bounds(figure, aligned), [0.0, 0.0, 200.0, 100.0]);
+        }
+        // The stroke of a rectangle is centred on the edge of its box.
+        for figure in [json!({ "kind": "rect" }), preset("rect")] {
+            assert_eq!(bounds(figure, stroked(8.0)), [0.0, 0.0, 200.0, 100.0]);
+        }
+    }
+
+    #[test]
+    fn the_stroke_of_a_curved_preset_is_as_wide_as_it_says() {
+        let geometry = json!({ "kind": "preset", "name": "blob" });
+        let layer = json!({ "geometry": geometry, "strokes": [{ "width": 6, "paint": { "kind": "color", "value": "#ffffff" } }] });
+        let colors = ColorContext::from_document(&Value::Null, None);
+        let mut pm = Pixmap::new(400, 400).expect("pixmap");
+        let path = build_layer_path(&geometry, &layer, 400.0, 400.0).expect("path");
+        paint_shape(&mut pm, &path, &layer, &colors, None, 400.0, 400.0, Transform::identity(), 1.0, None);
+        let row = (0..200).filter(|x| pm.pixel(*x, 200).is_some_and(|p| p.alpha() > 127)).count();
+        assert_eq!(row, 6);
+    }
 
     #[test]
     fn a_picture_takes_the_corners_of_its_layer() {

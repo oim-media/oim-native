@@ -22,9 +22,13 @@ use tiny_skia::{
 
 pub struct CachedTextLayer {
     pub pixmap: Pixmap,
-    pub pad: f32,
+    /// From the corner of the pixmap to the box of the text.
+    pub pad: (f32, f32),
     pub scale: f32,
 }
+
+/// How tall a text may be, in device pixels.
+const MAX_SIDE: f32 = 4096.0;
 
 pub type TextLayerCache = Mutex<HashMap<(u64, u32, u32), Arc<CachedTextLayer>>>;
 
@@ -283,7 +287,7 @@ pub fn render_text_layer(
     {
         let inv_scale = 1.0 / cached.scale;
         let tf = transform
-            .pre_translate(-cached.pad * inv_scale, -cached.pad * inv_scale)
+            .pre_translate(-cached.pad.0 * inv_scale, -cached.pad.1 * inv_scale)
             .pre_scale(inv_scale, inv_scale);
         let paint = PixmapPaint {
             opacity: layer_opacity.clamp(0.0, 1.0),
@@ -451,12 +455,6 @@ pub fn render_text_layer(
 
     // Render at scaled font metrics into a local pixmap & composite (clamped to prevent OOM)
     let render_w = ((layout_w * scale).ceil().clamp(1.0, 4096.0)) as u32;
-    let render_h = (((box_h.max(line_height * 4.0)) * scale).ceil().clamp(1.0, 4096.0)) as u32;
-
-    // Render into a local premultiplied pixmap sized to the scaled box, then composite with full transform
-    let Some(mut local) = Pixmap::new(render_w, render_h) else {
-        return;
-    };
 
     // If dropCap is active, measure the big floated first letter on the left and indent the body text
     let mut body_offset_x: f32 = 0.0;
@@ -484,7 +482,7 @@ pub fn render_text_layer(
         let dc_metrics = Metrics::new(dc_font_size * scale, dc_line_height * scale);
         let mut dc_buf = Buffer::new(font_system, dc_metrics);
         dc_buf.set_wrap(font_system, Wrap::None);
-        dc_buf.set_size(font_system, Some(render_w as f32), Some(render_h as f32));
+        dc_buf.set_size(font_system, Some(render_w as f32), Some(MAX_SIDE));
         let dc_attrs =
             nearest_face(font_system.db(), Attrs::new(), dc_family, 700, false).color(dc_cosmic);
         dc_buf.set_text(font_system, letter, &dc_attrs, Shaping::Advanced);
@@ -502,7 +500,7 @@ pub fn render_text_layer(
     let metrics = Metrics::new(font_size * scale, line_height * scale);
     let mut buffer = Buffer::new(font_system, metrics);
     buffer.set_wrap(font_system, Wrap::WordOrGlyph);
-    buffer.set_size(font_system, Some(body_w), Some(render_h as f32));
+    buffer.set_size(font_system, Some(body_w), Some(MAX_SIDE));
 
     let default_family = if explicit_family.is_none() {
         let db = font_system.db();
@@ -593,10 +591,20 @@ pub fn render_text_layer(
         .map_or(0.0, |r| r.line_top + r.line_height);
     let dc_content_h = dc_buffer_opt.as_ref().map_or(0.0, |(_, _, h)| *h);
     let total_content_h = body_content_h.max(dc_content_h);
-    let body_offset_y = if has_explicit_box_h && total_content_h > 0.0 {
-        ((box_h * scale - total_content_h) * 0.5).max(0.0)
+    let above = if has_explicit_box_h && total_content_h > 0.0 {
+        (box_h * scale - total_content_h) * 0.5
     } else {
         0.0
+    };
+    // Words that do not fit leave the box on both sides, so the pixmap starts that far above it.
+    let lift = (-above).max(0.0).ceil();
+    let body_offset_y = above + lift;
+
+    // Render into a local premultiplied pixmap sized to the scaled box, then composite with full transform
+    let render_h = (box_h.max(line_height * 4.0) * scale).max(body_offset_y + total_content_h);
+    let render_h = render_h.ceil().clamp(1.0, MAX_SIDE) as u32;
+    let Some(mut local) = Pixmap::new(render_w, render_h) else {
+        return;
     };
     let offset_y_i32 = body_offset_y.round() as i32;
 
@@ -858,7 +866,7 @@ pub fn render_text_layer(
     }
     let pad_u = max_pad.ceil() as u32;
     // From the corner of the pixmap to the box of the text.
-    let to_box = (pad_u + edge) as f32;
+    let to_box = ((pad_u + edge) as f32, (pad_u + edge) as f32 + lift);
     let cw = render_w + pad_u * 2;
     let ch = render_h + pad_u * 2;
     let Some(mut composed) = Pixmap::new(cw, ch) else {
@@ -916,7 +924,7 @@ pub fn render_text_layer(
 
     let inv_scale = 1.0 / scale;
     let tf = transform
-        .pre_translate(-to_box * inv_scale, -to_box * inv_scale)
+        .pre_translate(-to_box.0 * inv_scale, -to_box.1 * inv_scale)
         .pre_scale(inv_scale, inv_scale);
     let paint = PixmapPaint {
         opacity: layer_opacity.clamp(0.0, 1.0),
@@ -1226,6 +1234,38 @@ mod tests {
         // A thick underline is at the foot of the same box, 0.4 of the letter's size tall.
         let [line, _] = highlighted("ma{h}ss{/h}il", json!({ "style": "underline-thick", "paddingY": 0 }));
         assert!(line[3].abs_diff(tight[3]) <= 1 && height(line).abs_diff(12) <= 1, "{line:?} {tight:?}");
+    }
+
+    #[test]
+    fn words_that_do_not_fit_leave_the_box_on_both_sides() {
+        let words = ["ill"; 12].join("\n");
+        let rows = |height: f64| {
+            let mut db = fontdb::Database::new();
+            db.load_font_data(include_bytes!("../tests/data/fraunces.ttf").to_vec());
+            let layer = json!({
+                "box": { "height": height },
+                "text": { "content": words, "font": { "family": "Fraunces", "size": 20 }, "lineHeight": 1.0 },
+            });
+            let mut out = Pixmap::new(400, 400).unwrap();
+            let colors = ColorContext::from_document(&Value::Null, None);
+            let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
+            let cache = TextLayerCache::default();
+            // The second time it comes from the cache, to the same place.
+            let mut seen = [(0, 0); 2];
+            for seen in &mut seen {
+                out.fill(Color::TRANSPARENT);
+                let at = Transform::from_translate(0.0, 200.0 - height as f32 * 0.5);
+                render_text_layer(&mut out, &mut fonts, &mut SwashCache::new(), &cache, &layer, "en", "", &colors, 400.0, height as f32, at, 1.0);
+                let mut inked = out.pixels().iter().enumerate().filter(|(_, p)| p.alpha() > 100).map(|(i, _)| i / 400);
+                *seen = (inked.next().unwrap(), inked.next_back().unwrap());
+            }
+            assert_eq!(seen[0], seen[1]);
+            seen[0]
+        };
+        // Twelve lines of 20 around the middle of the box, whatever its height.
+        let fits = rows(300.0);
+        assert!(fits.1 - fits.0 > 220, "{fits:?}");
+        assert_eq!(rows(40.0), fits);
     }
 
     #[test]
