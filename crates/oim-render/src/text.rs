@@ -8,8 +8,8 @@ use crate::effects::gaussian_blur;
 use crate::paint::build_paint;
 use crate::woff::load_embedded_fonts;
 use cosmic_text::{
-    Align, Attrs, Buffer, CacheKeyFlags, Color as CosmicColor, Command, Family, FontSystem,
-    Metrics, Shaping, Stretch, Style, SwashCache, Weight, Wrap, fontdb,
+    Align, Attrs, Buffer, CacheKeyFlags, Color as CosmicColor, Command, Family, FeatureTag, FontFeatures,
+    FontSystem, Metrics, Shaping, Stretch, Style, SwashCache, Weight, Wrap, fontdb,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -68,6 +68,16 @@ fn nearest_face<'a>(
         attrs = attrs.cache_key_flags(CacheKeyFlags::FAKE_ITALIC);
     }
     attrs
+}
+
+/// Letters `em` further apart. As in CSS, they are then never joined in a ligature.
+fn spaced(attrs: Attrs<'_>, em: f32) -> Attrs<'_> {
+    if em == 0.0 || !em.is_finite() {
+        return attrs;
+    }
+    let mut features = FontFeatures::new();
+    features.disable(FeatureTag::STANDARD_LIGATURES).disable(FeatureTag::CONTEXTUAL_LIGATURES);
+    attrs.letter_spacing(em.clamp(-10.0, 10.0)).font_features(features)
 }
 
 /// The first stroke of a text with a flat colour: its width in canvas units, and that colour.
@@ -196,7 +206,11 @@ fn stroke_letters(
                     Command::Close => path.close(),
                 }
             }
-            let Some(path) = path.finish() else { continue };
+            // The outline comes upright: the text engine only leans the letter it paints, 14 degrees.
+            let leans = place.cache_key.flags.contains(CacheKeyFlags::FAKE_ITALIC);
+            let slant = if leans { -14_f32.to_radians().tan() } else { 0.0 };
+            let lean = Transform::from_row(1.0, 0.0, slant, 1.0, 0.0, 0.0);
+            let Some(path) = path.finish().and_then(|p| p.transform(lean)) else { continue };
             let mut paint = Paint::default();
             paint.set_color(color);
             let stroke = Stroke { width, ..Stroke::default() };
@@ -505,6 +519,9 @@ pub fn render_text_layer(
         None => base_attrs,
     };
 
+    let spacing = text_block.get("letterSpacing").and_then(Value::as_f64).unwrap_or(0.0) as f32 / font_size;
+    let base_attrs = spaced(base_attrs, spacing);
+
     if !mark_byte_ranges.is_empty() {
         let rich: Vec<(&str, Attrs)> = segments
             .iter()
@@ -518,6 +535,7 @@ pub fn render_text_layer(
                     let weight = if on("bold") { 700 } else { weight_num };
                     let plain = Attrs::new().color(cosmic_color);
                     a = nearest_face(font_system.db(), plain, family, weight, italic || on("italic"));
+                    a = spaced(a, spacing);
                 }
                 if let Some(mobj) = mark
                     && let Some(cval) = mobj.get("color")
@@ -1094,6 +1112,41 @@ mod tests {
         let (_, slanted) = ink("Similar", json!({ "italic": true }));
         assert_ne!(slanted, upright);
         assert_eq!(ink("{i}Similar{/i}", json!({})).1, slanted);
+    }
+
+    #[test]
+    fn a_faked_bold_leans_with_a_faked_italic() {
+        let (_, lean) = ink("Sill", json!({ "italic": true }));
+        let (_, both) = ink("Sill", json!({ "italic": true, "weight": 700 }));
+        let dark = |pixels: &[u8], x: usize, y: usize| pixels[(y * 400 + x) * 4 + 3] > 100;
+        let mut thicker = 0;
+        for y in 3..97 {
+            for x in (3..397).filter(|x| dark(&both, *x, y) && !dark(&lean, *x, y)) {
+                thicker += 1;
+                let near = (y - 3..=y + 3).any(|y| (x - 3..=x + 3).any(|x| dark(&lean, x, y)));
+                assert!(near, "ink away from the letter at {x}, {y}");
+            }
+        }
+        assert!(thicker > 0);
+    }
+
+    #[test]
+    fn letter_spacing_moves_every_letter_apart() {
+        let right = |content: &str, spacing: f64| {
+            let mut db = fontdb::Database::new();
+            db.load_font_data(include_bytes!("../tests/data/fraunces.ttf").to_vec());
+            let (_, pixels) = paint(db, &json!({ "text": {
+                "content": content, "letterSpacing": spacing, "marks": { "b": { "bold": true } },
+                "font": { "family": "Fraunces", "size": 60 },
+            } }));
+            pixels.chunks(4).enumerate().filter(|(_, p)| p[3] > 100).map(|(i, _)| i % 400).max().unwrap()
+        };
+        for content in ["Similar", "{b}Similar{/b}"] {
+            // Six gaps between seven letters.
+            assert!(right(content, 10.0).abs_diff(right(content, 0.0) + 60) <= 1, "{content}");
+            assert!(right(content, -5.0).abs_diff(right(content, 0.0) - 30) <= 1, "{content}");
+        }
+        assert_eq!(right("Similar", 1e300), right("Similar", 0.0));
     }
 
     /// How many pixels of a text with that fill and those extras are mostly red, green and blue.

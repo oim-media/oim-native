@@ -26,7 +26,7 @@ use crate::color::ColorContext;
 use crate::effects::{
     apply_image_filters, apply_layer_filters, has_layer_filters, pixel_offset,
 };
-use crate::fill::{paint_fill, painting_order};
+use crate::fill::{moves, paint_fill, painting_order};
 use crate::geometry::{
     apply_mask_layer, build_shape_path, paint_backdrop, paint_shape, paint_shape_masked,
     render_svg_paths, round_corners,
@@ -234,12 +234,12 @@ impl OimDocument {
         oim::reedit_permission(&self.metadata)
     }
 
-    /// Returns `true` if any layer in the document carries animation tracks.
+    /// Returns `true` if anything in the document moves: animation tracks, animated icons, patterns.
     pub fn has_animations(&self) -> bool {
-        self.metadata
-            .get("layers")
-            .and_then(Value::as_array)
-            .is_some_and(|ls| has_animations(ls))
+        let list = |at| self.metadata.pointer(at).and_then(Value::as_array);
+        let resources = self.metadata.get("resources");
+        list("/canvas/fills").is_some_and(|f| moves(f, resources))
+            || list("/layers").is_some_and(|l| has_animations(l, resources))
     }
 
     /// Hit-test a point `(x, y)` in native canvas pixel coordinates.
@@ -331,11 +331,14 @@ impl OimDocument {
             && !fills.is_empty()
         {
             let bg_key = (out_w, out_h, options.letterbox, palette_key.clone());
+            // A pattern that moves makes a background of its own for every frame.
+            let still = options.time_ms.is_none() || !moves(fills, resources);
             let cached_bg = self
                 .canvas_bg_cache
                 .lock()
                 .unwrap_or_else(|e| e.into_inner())
                 .get(&bg_key)
+                .filter(|_| still)
                 .cloned();
             if let Some(bg) = cached_bg {
                 pixmap.data_mut().copy_from_slice(bg.data());
@@ -364,18 +367,21 @@ impl OimDocument {
                         }
                     } else {
                         let normal = BlendMode::SourceOver;
-                        paint_fill(&mut bg_pm, &path, fill, &colors, (cw, ch), root_tf, 1.0, normal, None);
+                        let time = options.time_ms;
+                        paint_fill(&mut bg_pm, &path, fill, &colors, (cw, ch), root_tf, 1.0, normal, None, time);
                     }
                 }
                 pixmap.data_mut().copy_from_slice(bg_pm.data());
-                let mut guard = self
-                    .canvas_bg_cache
-                    .lock()
-                    .unwrap_or_else(|e| e.into_inner());
-                if guard.len() >= 8 {
-                    guard.clear();
+                if still {
+                    let mut guard = self
+                        .canvas_bg_cache
+                        .lock()
+                        .unwrap_or_else(|e| e.into_inner());
+                    if guard.len() >= 8 {
+                        guard.clear();
+                    }
+                    guard.insert(bg_key, Arc::new(bg_pm));
                 }
-                guard.insert(bg_key, Arc::new(bg_pm));
             }
         }
 
@@ -582,6 +588,7 @@ impl OimDocument {
                 parent_tf,
                 tf,
                 opacity,
+                time_ms,
             );
             return;
         }
@@ -699,7 +706,7 @@ impl OimDocument {
                                 && layer.get("fills").and_then(Value::as_array).is_some_and(|f| !f.is_empty())
                             {
                                 paint_shape_masked(
-                                    pixmap, geom, layer, colors, resources, w, h, tf, opacity,
+                                    pixmap, geom, layer, colors, resources, w, h, tf, opacity, time_ms,
                                 );
                             } else {
                                 render_svg_paths(pixmap, geom, layer, colors, w, h, tf, opacity);
@@ -708,18 +715,18 @@ impl OimDocument {
                         Some("preset") => {
                             if let Some(path) = build_shape_path(geom, layer.get("corners"), w, h) {
                                 paint_shape(
-                                    pixmap, &path, layer, colors, resources, w, h, tf, opacity,
+                                    pixmap, &path, layer, colors, resources, w, h, tf, opacity, time_ms,
                                 );
                             } else {
                                 paint_shape_masked(
-                                    pixmap, geom, layer, colors, resources, w, h, tf, opacity,
+                                    pixmap, geom, layer, colors, resources, w, h, tf, opacity, time_ms,
                                 );
                             }
                         }
                         _ => {
                             if let Some(path) = build_shape_path(geom, layer.get("corners"), w, h) {
                                 paint_shape(
-                                    pixmap, &path, layer, colors, resources, w, h, tf, opacity,
+                                    pixmap, &path, layer, colors, resources, w, h, tf, opacity, time_ms,
                                 );
                             }
                         }
@@ -865,12 +872,53 @@ fn resolve_active_language(available: &[String], requested: Option<&str>) -> Str
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use serde_json::json;
 
     #[test]
     fn a_panic_while_painting_is_an_error() {
         let result: Result<(), _> = no_panic(|| panic!("a font without glyphs"));
         assert!(matches!(result, Err(RenderError::Unpaintable)));
+    }
+
+    #[test]
+    fn a_moving_pattern_of_the_canvas_or_of_a_layer_changes_with_the_time() {
+        let bytes = include_bytes!("../../../tests/fixtures/mark_card.oim.png");
+        let fills = |motion: Value| {
+            json!([{ "kind": "pattern", "pattern": {
+                "preset": "clouds", "colors": ["#ffffff"], "bg": "#000000", "motion": motion,
+            } }])
+        };
+        let shape = |geometry: Value, fills: Value| {
+            json!([{ "type": "group", "children": [{
+                "type": "shape", "geometry": geometry, "fills": fills,
+                "box": { "x": 0, "y": 0, "width": 300, "height": 300 },
+            }] }])
+        };
+        let (moving, still) = (fills(json!({ "period": 2 })), fills(json!({})));
+        let rect = json!({ "kind": "rect" });
+        let blob = json!({ "kind": "preset", "name": "blob" });
+        let mut window = shape(rect.clone(), moving.clone());
+        window[0]["children"][0]["mask"] = json!({});
+        for (canvas, layers, moves) in [
+            (&moving, json!([]), true),
+            (&still, shape(rect.clone(), moving.clone()), true),
+            (&still, shape(blob, moving.clone()), true),
+            (&still, window, true),
+            (&still, shape(rect, still.clone()), false),
+        ] {
+            let mut doc = OimDocument::from_bytes(bytes).unwrap();
+            doc.metadata["canvas"]["fills"] = canvas.clone();
+            doc.metadata["layers"] = layers.clone();
+            assert_eq!(doc.has_animations(), moves, "{layers}");
+            let at = |time_ms| doc.render(&RenderOptions { time_ms, ..Default::default() }).unwrap().rgba;
+            let rest = at(None);
+            assert_eq!(at(Some(500.0)) != rest, moves, "{layers}");
+            // The frame painted in between is not the one kept for the next.
+            assert_eq!(at(None), rest);
+            assert_eq!(at(Some(2000.0)), rest);
+        }
     }
 }
