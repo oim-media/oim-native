@@ -173,7 +173,9 @@ fn paint_items(
             continue;
         }
         let curves: usize = paths[..count].iter().map(Path::len).sum();
-        *left = left.checked_sub(curves + STYLE_COST)?;
+        // A trimmed stroke is painted path by path.
+        let paints = if trim.is_some() { count.max(1) } else { 1 };
+        *left = left.checked_sub(curves + paints * STYLE_COST)?;
         let rgb = value_at(item.get("c")?, frame)?;
         let channel = |i: usize| rgb.get(i).map(|v| v.clamp(0.0, 1.0) as f32);
         let alpha = (of(item, "o")? / 100.0 * opacity).clamp(0.0, 1.0) as f32;
@@ -437,5 +439,15 @@ mod tests {
         };
         assert!(with(4).is_some());
         assert!(with(6).is_none());
+        // And so do many short paths, trimmed one by one.
+        let trim = |n: usize| {
+            let line = json!({ "ty": "sh", "ks": { "k": {
+                "c": false, "v": [[0, 5], [10, 5]], "i": [[0, 0], [0, 0]], "o": [[0, 0], [0, 0]],
+            } } });
+            let cut = json!({ "ty": "tm", "m": 1, "s": { "k": 0 }, "o": { "k": 0 }, "e": { "k": 50 } });
+            painted(&icon(json!({}), &[vec![line; n], vec![cut]].concat()), true, None)
+        };
+        assert!(trim(most - 1).is_some());
+        assert!(trim(most).is_none());
     }
 }
