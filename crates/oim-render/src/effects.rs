@@ -10,13 +10,17 @@ use tiny_skia::Pixmap;
 /// below, the exact kernel is short.
 const BOX_BLUR_FROM_SIGMA: f32 = 6.0;
 
+/// The radius comes from the file: without a limit, a huge one would hang the reader.
+const MAX_SIGMA: f32 = 500.0;
+
 /// Apply a Gaussian blur with standard deviation `sigma` (in pixels) in-place on a
 /// premultiplied `RGBA8` `tiny_skia::Pixmap`. Only the part of the pixmap that the
 /// painted pixels can reach is touched.
 pub fn gaussian_blur(pixmap: &mut Pixmap, sigma: f32) {
-    if sigma <= 0.1 {
+    if sigma.is_nan() || sigma <= 0.1 {
         return;
     }
+    let sigma = sigma.min(MAX_SIGMA);
     let (w, h) = (pixmap.width() as usize, pixmap.height() as usize);
     let boxes = box_sizes(sigma);
     let reach = if sigma < BOX_BLUR_FROM_SIGMA {
@@ -326,8 +330,10 @@ mod tests {
     fn blur_survives_boxes_wider_than_the_picture() {
         let mut pm = square(5, 0.0, 5.0);
         let before = pm.data().to_vec();
-        gaussian_blur(&mut pm, 300.0);
-        assert_eq!(pm.data(), before, "a flat picture stays flat");
+        for sigma in [300.0, 1e12, f32::INFINITY, f32::NAN] {
+            gaussian_blur(&mut pm, sigma);
+            assert_eq!(pm.data(), before, "a flat picture stays flat at {sigma}");
+        }
         let mut empty = Pixmap::new(5, 5).expect("pixmap");
         gaussian_blur(&mut empty, 10.0);
         assert!(empty.data().iter().all(|&b| b == 0));
