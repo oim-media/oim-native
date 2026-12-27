@@ -4,11 +4,10 @@
 use crate::color::ColorContext;
 use crate::effects::gaussian_blur;
 use crate::paint::build_paint;
-use crate::woff::decode_font_to_sfnt;
-use base64::Engine as _;
+use crate::woff::load_embedded_fonts;
 use cosmic_text::{
-    Align, Attrs, Buffer, Color as CosmicColor, Family, FontSystem, Metrics, Shaping, Style,
-    SwashCache, Weight, Wrap,
+    Align, Attrs, Buffer, CacheKeyFlags, Color as CosmicColor, Command, Family, FontSystem,
+    Metrics, Shaping, Stretch, Style, SwashCache, Weight, Wrap, fontdb,
 };
 use serde_json::Value;
 use std::collections::HashMap;
@@ -16,7 +15,7 @@ use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 use tiny_skia::{
-    Color, FillRule, FilterQuality, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Transform,
+    Color, FillRule, FilterQuality, Paint, PathBuilder, Pixmap, PixmapPaint, Rect, Stroke, Transform,
 };
 
 pub struct CachedTextLayer {
@@ -36,20 +35,86 @@ fn base_system_cosmic_db() -> &'static cosmic_text::fontdb::Database {
     })
 }
 
+/// `Attrs::metadata` of the glyphs the renderer has to thicken itself.
+const FAKE_BOLD: usize = 1;
+
+/// The face of the family nearest to what the text asks for, as a browser picks it: the layout
+/// drops a family without that exact weight and slant. What the face lacks is faked.
+fn nearest_face<'a>(
+    db: &fontdb::Database,
+    attrs: Attrs<'a>,
+    family: &'a str,
+    weight: u16,
+    italic: bool,
+) -> Attrs<'a> {
+    let style = if italic { Style::Italic } else { Style::Normal };
+    let query = fontdb::Query {
+        families: &[Family::Name(family)],
+        weight: Weight(weight),
+        stretch: Stretch::Normal,
+        style,
+    };
+    let attrs = attrs.family(Family::Name(family)).weight(Weight(weight)).style(style);
+    let Some(face) = db.query(&query).and_then(|id| db.face(id)) else {
+        return attrs;
+    };
+    let mut attrs = attrs.weight(face.weight).style(face.style).stretch(face.stretch);
+    if weight >= 600 && face.weight.0 < 600 {
+        attrs = attrs.metadata(FAKE_BOLD);
+    }
+    if italic && face.style == Style::Normal {
+        attrs = attrs.cache_key_flags(CacheKeyFlags::FAKE_ITALIC);
+    }
+    attrs
+}
+
+/// How much thicker a browser draws the letters of a bold it fakes, as part of their size.
+fn fake_bold_width(font_size: f32) -> f32 {
+    let t = ((font_size - 9.0) / 27.0).clamp(0.0, 1.0);
+    font_size * (1.0 / 24.0 + t * (1.0 / 32.0 - 1.0 / 24.0))
+}
+
+/// Paint the outline of the letters marked as `FAKE_BOLD` over themselves.
+fn thicken(
+    pixmap: &mut Pixmap,
+    buffer: &Buffer,
+    (fonts, cache): (&mut FontSystem, &mut SwashCache),
+    color: CosmicColor,
+    (dx, dy): (f32, f32),
+    font_size: f32,
+    scale: f32,
+) {
+    let stroke = Stroke { width: fake_bold_width(font_size) * scale, ..Stroke::default() };
+    for run in buffer.layout_runs() {
+        for glyph in run.glyphs.iter().filter(|g| g.metadata == FAKE_BOLD) {
+            let place = glyph.physical((0.0, run.line_y), 1.0);
+            let Some(outline) = cache.get_outline_commands(fonts, place.cache_key) else { continue };
+            let mut path = PathBuilder::new();
+            for command in outline {
+                match command {
+                    Command::MoveTo(p) => path.move_to(p.x, -p.y),
+                    Command::LineTo(p) => path.line_to(p.x, -p.y),
+                    Command::QuadTo(c, p) => path.quad_to(c.x, -c.y, p.x, -p.y),
+                    Command::CurveTo(a, b, p) => path.cubic_to(a.x, -a.y, b.x, -b.y, p.x, -p.y),
+                    Command::Close => path.close(),
+                }
+            }
+            let Some(path) = path.finish() else { continue };
+            let c = glyph.color_opt.unwrap_or(color);
+            let mut paint = Paint::default();
+            paint.set_color_rgba8(c.r(), c.g(), c.b(), c.a());
+            let x = place.x as f32 + place.cache_key.x_bin.as_float() + dx;
+            let y = place.y as f32 + dy;
+            pixmap.stroke_path(&path, &paint, &stroke, Transform::from_translate(x, y), None);
+        }
+    }
+}
+
 /// Build a `FontSystem` populated with all embedded fonts from the OIM document (WOFF/TTF/OTF)
 /// plus cached system fonts as fallback (avoids rescanning OS font directories per document).
 pub fn build_font_system(meta: &Value) -> FontSystem {
     let mut db = base_system_cosmic_db().clone();
-    if let Some(fonts) = meta.get("fonts").and_then(Value::as_array) {
-        for font in fonts {
-            if let Some(b64) = font.get("data").and_then(Value::as_str)
-                && let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
-                && let Some(sfnt) = decode_font_to_sfnt(&raw)
-            {
-                db.load_font_data(sfnt);
-            }
-        }
-    }
+    load_embedded_fonts!(db, meta);
     FontSystem::new_with_locale_and_db("en-US".to_string(), db)
 }
 
@@ -102,6 +167,10 @@ pub fn render_text_layer(
 
     // Build layer at opacity 1.0 into a cached padded pixmap, then composite with `layer_opacity`.
     let build_opacity = 1.0_f32;
+    // The layout panics without a single font to fall back to.
+    if font_system.db().is_empty() {
+        return;
+    }
     let Some(text_block) = layer.get("text") else {
         return;
     };
@@ -272,10 +341,8 @@ pub fn render_text_layer(
         let mut dc_buf = Buffer::new(font_system, dc_metrics);
         dc_buf.set_wrap(font_system, Wrap::None);
         dc_buf.set_size(font_system, Some(render_w as f32), Some(render_h as f32));
-        let dc_attrs = Attrs::new()
-            .family(Family::Name(dc_family))
-            .weight(Weight(700))
-            .color(dc_cosmic);
+        let dc_attrs =
+            nearest_face(font_system.db(), Attrs::new(), dc_family, 700, false).color(dc_cosmic);
         dc_buf.set_text(font_system, letter, &dc_attrs, Shaping::Advanced);
         dc_buf.shape_until_scroll(font_system, false);
 
@@ -322,14 +389,26 @@ pub fn render_text_layer(
         .weight(Weight(weight_num))
         .style(if italic { Style::Italic } else { Style::Normal })
         .color(cosmic_color);
+    let base_attrs = match explicit_family {
+        Some(name) => nearest_face(font_system.db(), base_attrs, name, weight_num, italic),
+        None => base_attrs,
+    };
 
-    if marks_map.is_some() && segments.len() > 1 {
+    if !mark_byte_ranges.is_empty() {
         let rich: Vec<(&str, Attrs)> = segments
             .iter()
             .map(|(seg, mark_key)| {
                 let mut a = base_attrs.clone();
-                if let Some(mk) = mark_key
-                    && let Some(mobj) = marks_map.and_then(|m| m.get(mk))
+                let mark = mark_key.as_ref().and_then(|key| marks_map?.get(key));
+                let on = |key| mark.and_then(|m| m.get(key)).and_then(Value::as_bool) == Some(true);
+                if let Some(family) = explicit_family
+                    && (on("bold") || on("italic"))
+                {
+                    let weight = if on("bold") { 700 } else { weight_num };
+                    let plain = Attrs::new().color(cosmic_color);
+                    a = nearest_face(font_system.db(), plain, family, weight, italic || on("italic"));
+                }
+                if let Some(mobj) = mark
                     && let Some(cval) = mobj.get("color")
                     && let Some(col) = colors.resolve_color(cval, build_opacity)
                 {
@@ -376,6 +455,9 @@ pub fn render_text_layer(
         dc_buf.draw(font_system, swash_cache, dc_cosmic, |x, y, w, h, color| {
             blend_glyph_rect(data, lw, lh, x, y + offset_y_i32, w, h, color);
         });
+        let size = dc_buf.metrics().font_size / scale;
+        let at = (0.0, offset_y_i32 as f32);
+        thicken(&mut local, &dc_buf, (font_system, swash_cache), dc_cosmic, at, size, scale);
     }
 
     // Draw inline mark-level highlights (`marks[key].highlight`, e.g. `{key}DARK COCOA{/key}`)
@@ -508,6 +590,8 @@ pub fn render_text_layer(
     buffer.draw(font_system, swash_cache, cosmic_color, |x, y, w, h, color| {
         blend_glyph_rect(data, lw, lh, x + offset_x_i32, y + offset_y_i32, w, h, color);
     });
+    let at = (offset_x_i32 as f32, offset_y_i32 as f32);
+    thicken(&mut local, &buffer, (font_system, swash_cache), cosmic_color, at, font_size, scale);
 
     // If text uses a gradient fill, apply gradient across the actual rendered text height (matching CSS background-clip: text)
     if let Some(gfill) = gradient_fill {
@@ -875,4 +959,64 @@ fn capitalize_words(s: &str) -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A text written with a font that is neither bold nor slanted: how much ink, and its pixels.
+    fn ink(content: &str, font: Value) -> (u64, Vec<u8>) {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(include_bytes!("../tests/data/fraunces.ttf").to_vec());
+        ink_with(db, content, font)
+    }
+
+    fn ink_with(db: fontdb::Database, content: &str, mut font: Value) -> (u64, Vec<u8>) {
+        let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
+        font["family"] = json!("Fraunces");
+        font["size"] = json!(60);
+        let layer = json!({ "text": {
+            "content": content, "font": font,
+            "marks": { "b": { "bold": true }, "i": { "italic": true } },
+        } });
+        let mut pixmap = Pixmap::new(400, 100).unwrap();
+        let colors = ColorContext::from_document(&Value::Null, None);
+        render_text_layer(
+            &mut pixmap,
+            &mut fonts,
+            &mut SwashCache::new(),
+            &TextLayerCache::default(),
+            &layer,
+            "en",
+            "",
+            &colors,
+            400.0,
+            100.0,
+            Transform::identity(),
+            1.0,
+        );
+        (pixmap.data().iter().map(|v| *v as u64).sum(), pixmap.take())
+    }
+
+    #[test]
+    fn a_text_without_any_font_is_left_out() {
+        let (ink, _) = ink_with(fontdb::Database::new(), "Similar", json!({}));
+        assert_eq!(ink, 0);
+    }
+
+    #[test]
+    fn a_bold_or_italic_the_font_lacks_is_faked() {
+        let (plain, upright) = ink("Similar", json!({}));
+        assert!(plain > 0);
+        let (bold, _) = ink("Similar", json!({ "weight": 700 }));
+        assert!(bold as f64 > plain as f64 * 1.05, "{bold} {plain}");
+        assert_eq!(ink("{b}Similar{/b}", json!({})).0, bold);
+
+        let (_, slanted) = ink("Similar", json!({ "italic": true }));
+        assert_ne!(slanted, upright);
+        assert_eq!(ink("{i}Similar{/i}", json!({})).1, slanted);
+    }
 }

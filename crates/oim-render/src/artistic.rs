@@ -8,8 +8,7 @@
 //! the document's embedded WOFF/TTF fonts loaded into `usvg::fontdb::Database`.
 
 use crate::color::ColorContext;
-use crate::woff::decode_font_to_sfnt;
-use base64::Engine as _;
+use crate::woff::load_embedded_fonts;
 use serde_json::Value;
 use std::collections::HashMap;
 use std::collections::hash_map::DefaultHasher;
@@ -162,16 +161,7 @@ fn base_system_svg_fontdb() -> &'static resvg::usvg::fontdb::Database {
 /// Build a `usvg::fontdb::Database` containing cached system fonts plus all embedded document fonts.
 pub fn build_svg_fontdb(meta: &Value) -> Arc<resvg::usvg::fontdb::Database> {
     let mut db = base_system_svg_fontdb().clone();
-    if let Some(fonts) = meta.get("fonts").and_then(Value::as_array) {
-        for font in fonts {
-            if let Some(b64) = font.get("data").and_then(Value::as_str)
-                && let Ok(raw) = base64::engine::general_purpose::STANDARD.decode(b64.trim())
-                && let Some(sfnt) = decode_font_to_sfnt(&raw)
-            {
-                db.load_font_data(sfnt);
-            }
-        }
-    }
+    load_embedded_fonts!(db, meta);
     Arc::new(db)
 }
 

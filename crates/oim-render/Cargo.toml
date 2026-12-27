@@ -3,7 +3,7 @@
 
 [package]
 name = "oim-render"
-description = "Pure-Rust CPU renderer for signed .oim.png interactive images (multilingual text, embedded WOFF fonts, shapes, gradients, SVG paths, palettes)"
+description = "Pure-Rust CPU renderer for signed .oim.png interactive images (multilingual text, embedded WOFF and WOFF2 fonts, shapes, gradients, SVG paths, palettes)"
 version.workspace = true
 edition.workspace = true
 license.workspace = true
@@ -23,6 +23,7 @@ png = "0.17"
 resvg = "0.45"
 serde_json = "1"
 tiny-skia = "0.11"
+wuff = { version = "0.2", default-features = false, features = ["brotli"] }
 
 [lints]
 workspace = true
