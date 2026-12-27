@@ -637,7 +637,7 @@ pub fn paint_shape(
                 else {
                     continue;
                 };
-                apply_image_filters(&mut bg, fx, scale);
+                apply_image_filters(&mut bg, fx, scale, true);
                 let mut mask = Mask::new(pixmap.width(), pixmap.height());
                 if let Some(m) = mask.as_mut() {
                     let clip_path = layer
@@ -746,7 +746,7 @@ pub fn paint_shape(
                         );
                         if let Some(filters) = fill.get("filters") {
                             let scale = (transform.sx.hypot(transform.ky)).max(0.01);
-                            apply_image_filters(&mut tmp, filters, scale);
+                            apply_image_filters(&mut tmp, filters, scale, false);
                         }
                         let pp = PixmapPaint {
                             blend_mode: blend,

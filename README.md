@@ -112,7 +112,7 @@ five that do not (`text-decorations`, `svg-path-dash`, `svg-path-dash-zero`, `pa
 - **Multilingual text** with embedded **WOFF 1.0 / TTF / OTF** fonts, per-language scalar font sizes, gradient fills, 3D extrusion, inline `{mark}` spans, highlights, and decorations
 - **All 22 canonical preset shapes** (`burst`, `star`, `cloud`, `arch`, `heart`, `pill`, `bubble`, etc.), rounded rects, ellipses, linear/radial gradients + named presets, strokes, blend modes, and SVG paths (`resvg`)
 - **Masks** (`window` and `cutout`), **palettes / modes** (`light`, `dark`, variable bindings)
-- **Gaussian blur** (layers and drop shadows) and **backdrop / media filters** (`grayscale`, `sepia`, `invert`, `duotone`, `brightness`, `contrast`, `saturate`, `blur`)
+- **Gaussian blur** (layers and drop shadows) and the **15 named image filters** of the specification, with `brightness`, `contrast`, `saturate`, `hueRotate` and `blur`, on pictures and on what is behind a layer (which also takes `duotone`)
 - **Keyframe animations & hit-testing** (`RenderOptions.time_ms` / `oim_render_rgba_at` with cubic-bezier easing, `oim_has_animations`, and `oim_hit_test`)
 
 ---
