@@ -18,6 +18,7 @@ mod geometry;
 mod lottie;
 mod paint;
 mod text;
+mod texture;
 mod woff;
 
 use crate::animate::{evaluate_layer_animation, has_animations, hit_test_layers};
@@ -35,6 +36,7 @@ use crate::paint::{
     decode_data_uri_pixmap_cached, decode_png_pixmap, draw_picture,
     paint_image_fill, parse_blend_mode, pixmap_to_straight_rgba, pixmap_to_straight_rgba_into, resolve_resource,
 };
+use crate::texture::{needs_isolation, paint_textures};
 use crate::text::{TextLayerCache, build_font_system, render_text_layer};
 use cosmic_text::{FontSystem, SwashCache};
 use serde_json::Value;
@@ -497,8 +499,9 @@ impl OimDocument {
 
         // Blur, shadows and glows come from what the layer paints: it is painted apart first.
         let is_text = layer_type == "text";
+        let isolated = needs_isolation(layer, layer_type == "shape", opacity);
         if !masks
-            && has_layer_filters(layer, is_text)
+            && (has_layer_filters(layer, is_text) || isolated)
             && let Some(mut alone) = Pixmap::new(pixmap.width(), pixmap.height())
         {
             self.render_layer_body(
@@ -520,6 +523,7 @@ impl OimDocument {
                 1.0,
                 time_ms,
             );
+            paint_textures(&mut alone, layer, colors, (w, h), tf);
             if let Some((left, top, done)) = apply_layer_filters(&alone, layer, is_text, colors, tf) {
                 let paint = PixmapPaint {
                     opacity: opacity.clamp(0.0, 1.0),
@@ -550,6 +554,9 @@ impl OimDocument {
             opacity,
             time_ms,
         );
+        if !masks {
+            paint_textures(pixmap, layer, colors, (w, h), tf);
+        }
     }
 
     #[allow(clippy::too_many_arguments)]
@@ -881,6 +888,35 @@ mod tests {
     fn a_panic_while_painting_is_an_error() {
         let result: Result<(), _> = no_panic(|| panic!("a font without glyphs"));
         assert!(matches!(result, Err(RenderError::Unpaintable)));
+    }
+
+    #[test]
+    fn a_texture_meets_the_canvas_unless_its_layer_is_isolated() {
+        let bytes = include_bytes!("../../../tests/fixtures/mark_card.oim.png");
+        let brightest = |extras: Value| {
+            let mut doc = OimDocument::from_bytes(bytes).unwrap();
+            doc.metadata["canvas"]["fills"] = json!([{ "kind": "color", "value": "#000000" }]);
+            let mut layer = json!({
+                "type": "shape", "geometry": { "kind": "rect" },
+                "box": { "x": 0, "y": 0, "width": 300, "height": 300 },
+                "effects": [{ "kind": "texture", "preset": "scanlines", "intensity": 100, "blend": "overlay" }],
+            });
+            for (key, value) in extras.as_object().unwrap() {
+                layer[key] = value.clone();
+            }
+            doc.metadata["layers"] = json!([layer]);
+            let image = doc.render(&RenderOptions::default()).unwrap();
+            image.rgba.chunks(4).map(|p| p[0]).max().unwrap()
+        };
+        // Over black, `overlay` leaves black. With nothing under it, white is seen.
+        assert_eq!(brightest(json!({})), 0);
+        assert!(brightest(json!({ "opacity": 0.5 })) > 100);
+        // Over the layer's own grey it is lighter than the grey, also when a filter follows.
+        let grey = json!([{ "kind": "color", "value": "#808080" }]);
+        assert!(brightest(json!({ "fills": grey })) > 200);
+        let mut effects = json!([{ "kind": "shadow", "color": "#000000", "blur": 0 }]);
+        effects.as_array_mut().unwrap().push(json!({ "kind": "texture", "preset": "scanlines", "intensity": 100 }));
+        assert!(brightest(json!({ "fills": grey, "effects": effects })) > 200);
     }
 
     #[test]

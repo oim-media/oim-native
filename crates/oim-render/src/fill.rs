@@ -413,7 +413,7 @@ type DrawnKey = (String, u32, u32, [u32; 6]);
 
 /// The markup drawn on a pixmap of that size. The last ones are kept: a background is the same
 /// in every frame of an animation.
-fn draw(svg: String, width: u32, height: u32, tf: Transform) -> Option<Arc<Pixmap>> {
+pub fn draw(svg: String, width: u32, height: u32, tf: Transform) -> Option<Arc<Pixmap>> {
     static DRAWN: Mutex<Vec<(DrawnKey, Arc<Pixmap>)>> = Mutex::new(Vec::new());
     const KEPT: usize = 8;
     let place = [tf.sx, tf.kx, tf.ky, tf.sy, tf.tx, tf.ty].map(f32::to_bits);
