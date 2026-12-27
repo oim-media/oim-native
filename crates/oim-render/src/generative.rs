@@ -1,184 +1,23 @@
 // Copyright (c) 2026 Xue Studios LLC
 // SPDX-License-Identifier: Apache-2.0
 
-//! Canonical ports of `@oim-media/core` pattern tiles (`patterns.ts`) and
-//! generative fills (`generative/primitives/layer-stack.ts` + `ramp.ts` + `rng.ts`).
+//! Generated backgrounds: the drawings of `@oim-media/core` (`generative/`), as the same SVG.
+//! `data/generators.json` is the catalogue of the core without its labels.
 
-use crate::color::ColorContext;
-use serde_json::Value;
+use crate::color::{ColorContext, is_markup_color};
+use serde_json::{Map, Value};
+use std::collections::HashMap;
+use std::f64::consts::{PI, TAU};
 use std::fmt::Write as _;
-use tiny_skia::{
-    BlendMode, FillRule, FilterQuality, Mask, Paint, Path, Pattern, Pixmap, PixmapPaint,
-    SpreadMode, Transform,
-};
+use std::sync::LazyLock;
 
-fn seeded_random(seed: f64) -> f64 {
-    let x = seed.sin() * 10000.0;
-    x - x.floor()
-}
+/// Core's own cap: a very tall, very thin box would ask for millions of cells.
+const MAX_ROWS: f64 = 400.0;
 
-fn pattern_preset_svg(name: &str) -> Option<&'static str> {
-    match name {
-        "clouds" => Some(r#"<path d="M17.5 19A5.5 5.5 0 0 0 18 8.02a7.5 7.5 0 0 0-14.93 2.1A5.5 5.5 0 0 0 4.5 21h13a1 1 0 0 0 0-2z" />"#),
-        "stars" => Some(r#"<path d="M12 2l3.09 6.26L22 9.27l-5 4.87 1.18 6.88L12 17.77l-6.18 3.25L7 14.14 2 9.27l6.91-1.01L12 2z" />"#),
-        "heart" => Some(r#"<path d="M19 14c1.49-1.46 3-3.21 3-5.5A5.5 5.5 0 0 0 16.5 3c-1.76 0-3 .5-4.5 2-1.5-1.5-2.74-2-4.5-2A5.5 5.5 0 0 0 2 8.5c0 2.3 1.5 4.05 3 5.5l7 7Z" />"#),
-        "bubbles" => Some(r#"<circle cx="12" cy="12" r="8" fill="none" stroke-width="2" /><circle cx="15" cy="9" r="2" />"#),
-        "bolt" => Some(r#"<path d="M13 2L3 14h9l-1 8 10-12h-9l1-8z" />"#),
-        "leaf" => Some(r#"<path d="M11 20A7 7 0 0 1 9.8 6.1C15.5 5 17 4.48 19 2c1 2 2 3.5 1 8a7 7 0 0 1-9 10z" />"#),
-        "drop" => Some(r#"<path d="M12 22a7 7 0 0 0 7-7c0-4.3-7-13-7-13S5 10.7 5 15a7 7 0 0 0 7 7z" />"#),
-        "moon" => Some(r#"<path d="M12 3a6 6 0 0 0 9 9 9 9 0 1 1-9-9Z" />"#),
-        "crown" => Some(r#"<path d="M2 4l3 12h14l3-12-6 7-4-7-4 7-6-7z" />"#),
-        "grid" => Some(r#"<path d="M24 0 H0 V24" fill="none" stroke-width="1" />"#),
-        "waves" => Some(r#"<path d="M0 12 Q6 6 12 12 T24 12" fill="none" stroke-width="2" stroke-linecap="round" />"#),
-        "stripes" => Some(r#"<path d="M0 0 L24 24 M-12 12 L12 36 M12 -12 L36 12" fill="none" stroke-width="3" />"#),
-        "dots" => Some(r#"<circle cx="12" cy="12" r="6" />"#),
-        "zigzags" => Some(r#"<path d="M0 12 L6 18 L18 6 L24 12" fill="none" stroke-width="2" stroke-linejoin="round" />"#),
-        _ => None,
-    }
-}
-
-/// Render an OIM 2.0 `pattern` fill tiled across `path` using the exact canonical `generatePatternSVG` math.
-#[allow(clippy::too_many_arguments)]
-pub fn paint_pattern_fill(
-    pixmap: &mut Pixmap,
-    path: &Path,
-    pat: &Value,
-    colors: &ColorContext,
-    transform: Transform,
-    opacity: f32,
-    blend: BlendMode,
-) {
-    // Skip custom `tile` (1.x background pattern already baked or handled separately)
-    if pat.get("tile").is_some() {
-        return;
-    }
-
-    let preset = pat.get("preset").and_then(Value::as_str).unwrap_or("clouds");
-    let bg = pat
-        .get("bg")
-        .and_then(|v| colors.resolve_str(v))
-        .unwrap_or("transparent");
-    let scale = pat.get("scale").and_then(Value::as_f64).unwrap_or(1.0);
-    let colors_list: Vec<String> = pat
-        .get("colors")
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| colors.resolve_str(v).map(ToString::to_string))
-                .collect()
-        })
-        .filter(|v: &Vec<String>| !v.is_empty())
-        .unwrap_or_else(|| vec!["#D1D1C7".to_string()]);
-    let active_svgs: Vec<&str> = pat
-        .get("svgs")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_str).collect())
-        .filter(|v: &Vec<&str>| !v.is_empty())
-        .unwrap_or_else(|| vec![preset]);
-    let sizes: Vec<f64> = pat
-        .get("sizes")
-        .and_then(Value::as_array)
-        .map(|arr| arr.iter().filter_map(Value::as_f64).collect())
-        .unwrap_or_default();
-
-    let base_size = 160.0_f64;
-    let count_val: usize = 15;
-    let dispersion_val = 0.5_f64;
-    let cols = (count_val as f64).sqrt().ceil() as usize;
-    let rows = count_val.div_ceil(cols);
-    let grid_size = base_size / cols as f64;
-
-    let mut content = String::with_capacity(4096);
-    let offsets: [(f64, f64); 9] = [
-        (0.0, 0.0),
-        (-base_size, 0.0),
-        (base_size, 0.0),
-        (0.0, -base_size),
-        (0.0, base_size),
-        (-base_size, -base_size),
-        (-base_size, base_size),
-        (base_size, -base_size),
-        (base_size, base_size),
-    ];
-
-    for r in 0..rows {
-        for c in 0..cols {
-            let idx = r * cols + c;
-            if idx >= count_val {
-                break;
-            }
-            let seed_base = idx as f64 * 23.456 + 1.23;
-            let base_x = c as f64 * grid_size + grid_size / 2.0;
-            let base_y = r as f64 * grid_size + grid_size / 2.0;
-            let disp_x = (seeded_random(seed_base) - 0.5) * grid_size * dispersion_val * 1.5;
-            let disp_y = (seeded_random(seed_base + 7.4) - 0.5) * grid_size * dispersion_val * 1.5;
-            let pos_x = (base_x + disp_x).clamp(5.0, base_size - 5.0);
-            let pos_y = (base_y + disp_y).clamp(5.0, base_size - 5.0);
-
-            let color = &colors_list[idx % colors_list.len()];
-            let svg_idx = idx % active_svgs.len();
-            let svg_item = active_svgs[svg_idx];
-            let size_mult = sizes.get(svg_idx).copied().unwrap_or(1.0);
-            let scale_var =
-                (0.8 + (seeded_random(seed_base + 13.9) - 0.5) * 0.7 * dispersion_val)
-                    * size_mult
-                    * scale;
-            let rot_var = seeded_random(seed_base + 19.3) * 360.0 * dispersion_val;
-            let markup = pattern_preset_svg(svg_item).unwrap_or(r#"<circle cx="12" cy="12" r="6" />"#);
-            let is_stroke_only =
-                matches!(svg_item, "waves" | "grid" | "stripes" | "zigzags");
-            let fill_attr = if is_stroke_only { "none" } else { color.as_str() };
-            let stroke_attr = if is_stroke_only { color.as_str() } else { "none" };
-            let sw_attr = if is_stroke_only { "1.5" } else { "0" };
-
-            for (dx, dy) in offsets {
-                let x = pos_x + dx;
-                let y = pos_y + dy;
-                if x > -30.0 && x < base_size + 30.0 && y > -30.0 && y < base_size + 30.0 {
-                    let _ = write!(
-                        content,
-                        r#"<g transform="translate({x}, {y}) scale({scale_var}) rotate({rot_var}) translate(-12, -12)" fill="{fill_attr}" stroke="{stroke_attr}" stroke-width="{sw_attr}" stroke-linecap="round" stroke-linejoin="round">{markup}</g>"#
-                    );
-                }
-            }
-        }
-    }
-
-    let bg_rect = if bg.eq_ignore_ascii_case("transparent") || bg.eq_ignore_ascii_case("none") {
-        String::new()
-    } else {
-        format!(r#"<rect width="100%" height="100%" fill="{bg}" />"#)
-    };
-    let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="160" height="160" viewBox="0 0 160 160">{bg_rect}{content}</svg>"#
-    );
-
-    let opt = resvg::usvg::Options::default();
-    let Ok(tree) = resvg::usvg::Tree::from_str(&svg, &opt) else {
-        return;
-    };
-    let Some(mut tile) = Pixmap::new(160, 160) else {
-        return;
-    };
-    let mut pmut = tile.as_mut();
-    resvg::render(&tree, Transform::identity(), &mut pmut);
-
-    let paint = Paint {
-        shader: Pattern::new(
-            tile.as_ref(),
-            SpreadMode::Repeat,
-            FilterQuality::Bicubic,
-            opacity.clamp(0.0, 1.0),
-            Transform::identity(),
-        ),
-        blend_mode: blend,
-        anti_alias: true,
-        ..Paint::default()
-    };
-    pixmap.fill_path(path, &paint, FillRule::Winding, transform, None);
-}
-
-// --- Generative fills (`stacked-waves` / `layer-stack`, Mulberry32 + Oklab) ---
+#[allow(clippy::expect_used)]
+static CATALOG: LazyLock<Value> = LazyLock::new(|| {
+    serde_json::from_str(include_str!("../data/generators.json")).expect("generators.json is valid")
+});
 
 struct Mulberry32(u32);
 
@@ -270,239 +109,893 @@ fn interpolate_oklab(c1: &str, c2: &str, t: f64) -> String {
     oklab_to_hex(l1 + (l2 - l1) * ct, a1 + (a2 - a1) * ct, bb1 + (bb2 - bb1) * ct)
 }
 
-fn ramp_color(stops: &[String], mode: &str, direction: &str, i: usize, total: usize) -> String {
-    if stops.is_empty() {
-        return "#3b82f6".to_string();
-    }
-    if total <= 1 || stops.len() == 1 {
-        return stops[0].clone();
-    }
-    let mut t = i as f64 / (total - 1) as f64;
-    if direction == "reverse" {
-        t = 1.0 - t;
-    } else if direction == "radial" {
-        t = (t - 0.5).abs() * 2.0;
-    }
-    if mode == "monochrome" || stops.len() == 2 {
-        return interpolate_oklab(&stops[0], &stops[stops.len() - 1], t);
-    }
-    let seg_count = stops.len() - 1;
-    let scaled = t * seg_count as f64;
-    let idx = (scaled.floor() as usize).min(seg_count - 1);
-    interpolate_oklab(&stops[idx], &stops[idx + 1], scaled - idx as f64)
+
+/// A number of the file, as `Number()` reads it.
+fn number(v: Option<&Value>) -> Option<f64> {
+    let v = v?;
+    v.as_f64().or_else(|| v.as_str()?.trim().parse().ok()).filter(|n: &f64| n.is_finite())
 }
 
-/// Paint an OIM 2.0 `generative` fill (`stacked-waves`, `stacked-peaks`, `stacked-steps`, `stacked-zigzags`)
-/// clipped to `path`.
-#[allow(clippy::too_many_arguments)]
-pub fn paint_generative_fill(
-    pixmap: &mut Pixmap,
-    path: &Path,
-    gen_cfg: &Value,
-    colors: &ColorContext,
-    w: f32,
-    h: f32,
-    transform: Transform,
-    opacity: f32,
-    blend: BlendMode,
-) {
-    let gen_id = gen_cfg
-        .get("generatorId")
-        .and_then(Value::as_str)
-        .unwrap_or("stacked-waves");
-    let interpolation = match gen_id {
-        "stacked-peaks" => "peak",
-        "stacked-steps" => "step",
-        "stacked-zigzags" => "zigzag",
-        _ => "wave",
-    };
+/// JavaScript's `Math.round`.
+fn round(v: f64) -> f64 {
+    (v + 0.5).floor()
+}
 
-    let params = gen_cfg.get("params");
-    let layers = params
-        .and_then(|p| p.get("layers"))
-        .and_then(Value::as_u64)
-        .unwrap_or(5)
-        .clamp(1, 12) as usize;
-    let frequency = params
-        .and_then(|p| p.get("frequency"))
-        .and_then(Value::as_u64)
-        .unwrap_or(4)
-        .clamp(2, 12) as usize;
-    let amplitude = params
-        .and_then(|p| p.get("amplitude"))
-        .and_then(Value::as_f64)
-        .unwrap_or(0.5)
-        .clamp(0.0, 1.0);
-    let balance = params
-        .and_then(|p| p.get("balance"))
-        .and_then(Value::as_f64)
-        .unwrap_or(0.5)
-        .clamp(0.0, 1.0);
-    let anchor = params
-        .and_then(|p| p.get("anchor"))
-        .and_then(Value::as_str)
-        .unwrap_or("bottom");
-    let seed = gen_cfg.get("seed").and_then(Value::as_u64).unwrap_or(1) as u32;
+fn lerp(a: f64, b: f64, t: f64) -> f64 {
+    a + (b - a) * t
+}
 
-    let col_cfg = gen_cfg.get("colors");
-    let bg_visible = col_cfg
-        .and_then(|c| c.get("backgroundVisible"))
-        .and_then(Value::as_bool)
-        .unwrap_or(true);
-    let bg_color = col_cfg
-        .and_then(|c| c.get("background"))
-        .and_then(|v| colors.resolve_str(v))
-        .unwrap_or("#0f172a");
-    let mode = col_cfg
-        .and_then(|c| c.get("mode"))
-        .and_then(Value::as_str)
-        .unwrap_or("palette");
-    let direction = col_cfg
-        .and_then(|c| c.get("direction"))
-        .and_then(Value::as_str)
-        .unwrap_or("forward");
-    let stops: Vec<String> = col_cfg
-        .and_then(|c| c.get("stops"))
-        .and_then(Value::as_array)
-        .map(|arr| {
-            arr.iter()
-                .filter_map(|v| colors.resolve_str(v).map(ToString::to_string))
+type Pt = (f64, f64);
+
+struct Params(Map<String, Value>);
+
+impl Params {
+    /// The generator's parameters inside their limits, over what each of its layers fixes.
+    fn new(spec: &Value, layer: &Value, config: &Value) -> Self {
+        let mut out = layer.get("fixed").and_then(Value::as_object).cloned().unwrap_or_default();
+        for (key, rule) in spec.get("params").and_then(Value::as_object).into_iter().flatten() {
+            let given = config.get("params").and_then(|p| p.get(key));
+            let mut value = given.or(rule.get("default")).cloned().unwrap_or_default();
+            if let (Some(min), Some(max)) = (number(rule.get("min")), number(rule.get("max")))
+                && let Some(n) = number(Some(&value)).or_else(|| number(rule.get("default")))
+            {
+                value = n.clamp(min, max).into();
+            }
+            out.insert(key.clone(), value);
+        }
+        Self(out)
+    }
+
+    fn num(&self, key: &str, min: f64, max: f64, default: f64) -> f64 {
+        number(self.0.get(key)).unwrap_or(default).clamp(min, max)
+    }
+
+    fn text(&self, key: &str) -> &str {
+        self.0.get(key).and_then(Value::as_str).unwrap_or("")
+    }
+
+    fn on(&self, key: &str) -> bool {
+        self.0.get(key).and_then(Value::as_bool).unwrap_or(false)
+    }
+}
+
+struct Stop {
+    offset: f64,
+    color: String,
+    opacity: f64,
+}
+
+struct Ctx {
+    w: f64,
+    h: f64,
+    bleed: f64,
+    rng: Mulberry32,
+    defs: String,
+    ids: HashMap<String, usize>,
+    stops: Vec<String>,
+    mode: String,
+    direction: String,
+}
+
+impl Ctx {
+    fn ramp(&self, i: usize, total: usize) -> String {
+        if total <= 1 {
+            return self.stops[0].clone();
+        }
+        let mut t = i as f64 / (total - 1) as f64;
+        match self.direction.as_str() {
+            "reverse" => t = 1.0 - t,
+            "radial" => t = (t - 0.5).abs() * 2.0,
+            _ => {}
+        }
+        let last = self.stops.len() - 1;
+        if self.mode == "monochrome" || last <= 1 {
+            return interpolate_oklab(&self.stops[0], &self.stops[last], t);
+        }
+        let scaled = t * last as f64;
+        // A ring counts one past the last colour: reversed, that is below 0 (the cast stops there).
+        let at = (scaled.floor() as usize).min(last - 1);
+        interpolate_oklab(&self.stops[at], &self.stops[at + 1], scaled - at as f64)
+    }
+
+    /// Write a definition once; `body` gets its id.
+    fn define(&mut self, body: impl Fn(usize) -> String) -> usize {
+        let key = body(0);
+        let next = self.ids.len() + 1;
+        if let Some(id) = self.ids.get(&key) {
+            return *id;
+        }
+        self.ids.insert(key, next);
+        self.defs.push_str(&body(next));
+        next
+    }
+
+    fn gradient(&mut self, tag: &str, axis: &str, stops: &[Stop]) -> usize {
+        let mut inner = String::new();
+        for s in stops {
+            let _ = write!(
+                inner,
+                r#"<stop offset="{}%" stop-color="{}" stop-opacity="{}"/>"#,
+                s.offset, s.color, s.opacity
+            );
+        }
+        self.define(|id| format!(r#"<{tag} id="d{id}" {axis}>{inner}</{tag}>"#))
+    }
+
+    fn blur(&mut self, px: f64) -> usize {
+        self.define(|id| {
+            format!(r#"<filter id="d{id}"><feGaussianBlur stdDeviation="{px}"/></filter>"#)
+        })
+    }
+}
+
+fn join(points: &[Pt]) -> String {
+    let mut out = String::new();
+    for (x, y) in points {
+        let _ = write!(out, "{}{x} {y}", if out.is_empty() { "" } else { " L " });
+    }
+    out
+}
+
+fn polygon(points: &[Pt], attrs: &str) -> String {
+    format!(r#"<path d="M {} Z" {attrs}/>"#, join(points))
+}
+
+fn layer_stack(p: &Params, ctx: &mut Ctx) -> String {
+    let layers = p.num("layers", 1.0, 12.0, 5.0) as usize;
+    let frequency = p.num("frequency", 2.0, 12.0, 4.0) as usize;
+    let amplitude = p.num("amplitude", 0.0, 1.0, 0.5);
+    let balance = p.num("balance", 0.0, 1.0, 0.5);
+    let anchor = p.text("anchor");
+    let shared = p.text("boundary") != "independent";
+    let (w, h, bleed) = (ctx.w, ctx.h, ctx.bleed);
+
+    let vertical = !matches!(anchor, "left" | "right");
+    let (main, cross) = if vertical { (h, w) } else { (w, h) };
+    let span = main / (layers as f64 + 1.0);
+    let bias = (balance - 0.5) * cross * 0.4;
+
+    let fronts: Vec<Vec<Pt>> = (0..layers)
+        .map(|l| {
+            (0..=frequency)
+                .map(|f| {
+                    let noise = (ctx.rng.next() - 0.5) * span * amplitude * 1.6;
+                    // Not clamp: in a box under 20 units the limits cross.
+                    let depth = ((l as f64 + 1.0) * span + noise).min(main - 10.0).max(10.0);
+                    let along = f as f64 * (cross / frequency as f64)
+                        + if f > 0 && f < frequency { bias } else { 0.0 };
+                    match anchor {
+                        "top" => (along, depth),
+                        "left" => (depth, along),
+                        "right" => (w - depth, along),
+                        _ => (along, h - depth),
+                    }
+                })
                 .collect()
         })
-        .unwrap_or_else(|| vec!["#3b82f6".to_string(), "#0f172a".to_string()]);
+        .collect();
 
-    let width = w as f64;
-    let height = h as f64;
-    let bleed = 2.0_f64;
-    let is_vertical = anchor == "bottom" || anchor == "top";
-    let main_size = if is_vertical { height } else { width };
-    let cross_size = if is_vertical { width } else { height };
-    let layer_span = main_size / (layers as f64 + 1.0);
-    let bias = (balance - 0.5) * cross_size * 0.4;
-
-    let mut rng = Mulberry32::new(seed);
-    let mut all_points: Vec<Vec<(f64, f64)>> = Vec::with_capacity(layers);
-    for l in 0..layers {
-        let base_offset = (l as f64 + 1.0) * layer_span;
-        let step_cross = cross_size / frequency as f64;
-        let mut pts = Vec::with_capacity(frequency + 1);
-        for f in 0..=frequency {
-            let cross_pos = f as f64 * step_cross;
-            let noise = (rng.next() - 0.5) * layer_span * amplitude * 1.6;
-            let point_offset = (base_offset + noise).clamp(10.0, (main_size - 10.0).max(10.0));
-            if is_vertical {
-                let x = cross_pos + if f > 0 && f < frequency { bias } else { 0.0 };
-                let y = if anchor == "bottom" {
-                    height - point_offset
-                } else {
-                    point_offset
-                };
-                pts.push((x, y));
-            } else {
-                let y = cross_pos + if f > 0 && f < frequency { bias } else { 0.0 };
-                let x = if anchor == "right" {
-                    width - point_offset
-                } else {
-                    point_offset
-                };
-                pts.push((x, y));
-            }
+    let mut out = String::new();
+    for step in 0..layers {
+        let l = if shared { step } else { layers - 1 - step };
+        let color = ctx.ramp(l, layers);
+        let front = &fronts[l];
+        let mut d = format!("M {} {}", front[0].0, front[0].1);
+        for pair in front.windows(2) {
+            let ((ax, ay), (bx, by)) = (pair[0], pair[1]);
+            let _ = match p.text("interpolation") {
+                "step" if vertical => write!(d, " L {bx} {ay} L {bx} {by}"),
+                "step" => write!(d, " L {ax} {by} L {bx} {by}"),
+                "peak" => write!(d, " L {bx} {by}"),
+                "zigzag" => {
+                    let push = if l % 2 == 0 { 30.0 } else { -30.0 };
+                    let (px, py) = if vertical { (0.0, push) } else { (push, 0.0) };
+                    write!(d, " L {} {} L {bx} {by}", (ax + bx) / 2.0 + px, (ay + by) / 2.0 + py)
+                }
+                _ => {
+                    let cx = ax + (bx - ax) * 0.5;
+                    write!(d, " C {cx} {ay}, {cx} {by}, {bx} {by}")
+                }
+            };
         }
-        all_points.push(pts);
-    }
-
-    let mut markup = String::with_capacity(2048);
-    if bg_visible {
+        let (dx, dy) = match anchor {
+            "top" => (0.0, -bleed),
+            "left" => (-bleed, 0.0),
+            "right" => (bleed, 0.0),
+            _ => (0.0, bleed),
+        };
+        let back: Vec<Pt> = if shared && l > 0 {
+            fronts[l - 1].iter().rev().map(|(x, y)| (x + dx, y + dy)).collect()
+        } else {
+            match anchor {
+                "top" => vec![(w, -bleed), (0.0, -bleed)],
+                "left" => vec![(-bleed, h), (-bleed, 0.0)],
+                "right" => vec![(w + bleed, h), (w + bleed, 0.0)],
+                _ => vec![(w, h + bleed), (0.0, h + bleed)],
+            }
+        };
         let _ = write!(
-            markup,
-            r#"<rect width="{width}" height="{height}" fill="{bg_color}" />"#
+            out,
+            r#"<path d="{d} L {} Z" fill="{color}" stroke="{color}" stroke-width="0.5" stroke-linejoin="round" stroke-linecap="round"/>"#,
+            join(&back)
         );
     }
+    out
+}
 
-    for l in 0..layers {
-        let color = ramp_color(&stops, mode, direction, l, layers);
-        let pts = &all_points[l];
-        let mut d = String::new();
-        let _ = write!(d, "M {} {}", pts[0].0, pts[0].1);
-        match interpolation {
-            "step" => {
-                for p in 0..pts.len() - 1 {
-                    let (p1, p2) = (pts[p], pts[p + 1]);
-                    if is_vertical {
-                        let _ = write!(d, " L {} {} L {} {}", p2.0, p1.1, p2.0, p2.1);
-                    } else {
-                        let _ = write!(d, " L {} {} L {} {}", p1.0, p2.1, p2.0, p2.1);
+fn scatter(p: &Params, ctx: &mut Ctx) -> String {
+    let count = p.num("count", 1.0, 40.0, 3.0) as usize;
+    let min = p.num("sizeMin", 10.0, f64::MAX, 60.0);
+    let max = p.num("sizeMax", 10.0, f64::MAX, 180.0).max(min);
+    let distance = p.num("minDistance", 0.0, f64::MAX, 40.0);
+    let mut placed: Vec<(f64, f64, f64)> = Vec::new();
+    for _ in 0..count * 50 {
+        if placed.len() == count {
+            break;
+        }
+        let (x, y) = (ctx.rng.next() * ctx.w, ctx.rng.next() * ctx.h);
+        let r = lerp(min, max, ctx.rng.next());
+        if placed.iter().all(|(a, b, s)| (x - a).hypot(y - b) >= s + r + distance) {
+            placed.push((x, y, r));
+        }
+    }
+    let mut out = String::new();
+    for (i, (x, y, r)) in placed.iter().enumerate() {
+        let color = ctx.ramp(i, placed.len());
+        let _ = if p.text("element") == "petal" {
+            write!(
+                out,
+                r#"<path d="M {x} {y} C {} {}, {} {y}, {x} {} Z" fill="{color}" stroke="{color}" opacity="0.85"/>"#,
+                x + r,
+                y - r * 1.5,
+                x + r * 2.0,
+                y + r * 2.0
+            )
+        } else {
+            write!(out, r#"<circle cx="{x}" cy="{y}" r="{r}" fill="{color}" opacity="0.85"/>"#)
+        };
+    }
+    out
+}
+
+/// A smooth closed curve through the middles of the sides of a polygon.
+fn smooth(points: &[Pt]) -> String {
+    let mid = |a: Pt, b: Pt| ((a.0 + b.0) / 2.0, (a.1 + b.1) / 2.0);
+    let start = mid(points[points.len() - 1], points[0]);
+    let mut d = format!("M{} {}", start.0, start.1);
+    for (i, a) in points.iter().enumerate() {
+        let m = mid(*a, points[(i + 1) % points.len()]);
+        let _ = write!(d, "Q{} {} {} {}", a.0, a.1, m.0, m.1);
+    }
+    d + "Z"
+}
+
+fn blob(p: &Params, ctx: &mut Ctx) -> String {
+    let count = p.num("count", 1.0, 6.0, 1.0) as usize;
+    let corners = p.num("points", 5.0, 14.0, 8.0) as usize;
+    let irregularity = p.num("irregularity", 0.0, 1.0, 0.5);
+    let base = (ctx.w.min(ctx.h) * 0.45).max(100.0);
+    let (tx, ty) = match p.text("anchor") {
+        "corner-tl" => (0.0, 0.0),
+        "corner-tr" => (ctx.w, 0.0),
+        "corner-bl" => (0.0, ctx.h),
+        "corner-br" => (ctx.w, ctx.h),
+        _ => (ctx.w / 2.0, ctx.h / 2.0),
+    };
+    let mut out = String::new();
+    for b in 0..count {
+        let size = base * (1.0 - b as f64 * 0.15);
+        let points: Vec<Pt> = (0..corners)
+            .map(|i| {
+                let angle = i as f64 * (TAU / corners as f64);
+                let r = (size + (ctx.rng.next() - 0.5) * size * irregularity).max(20.0);
+                (angle.cos() * r, angle.sin() * r)
+            })
+            .collect();
+        // Core starts at the first corner, not at a middle.
+        let d = smooth(&points);
+        let d = format!("M{} {}{}", points[0].0, points[0].1, &d[d.find('Q').unwrap_or(0)..]);
+        let _ = write!(
+            out,
+            r#"<g transform="translate({tx}, {ty})"><path d="{d}" fill="{}" opacity="{}"/></g>"#,
+            ctx.ramp(b, count),
+            0.9 - b as f64 * 0.1
+        );
+    }
+    out
+}
+
+fn mesh(p: &Params, ctx: &mut Ctx) -> String {
+    let cols = p.num("resolution", 3.0, 20.0, 8.0) as usize;
+    let distortion = p.num("distortion", 0.0, 1.0, 0.6);
+    let border = p.num("borderWidth", 0.0, 4.0, 0.5);
+    let rows = round(cols as f64 * (ctx.h / ctx.w)).clamp(3.0, MAX_ROWS) as usize;
+    let (sx, sy) = (ctx.w / cols as f64, ctx.h / rows as f64);
+    let mut grid = Vec::with_capacity(rows + 1);
+    for r in 0..=rows {
+        let mut row: Vec<Pt> = Vec::with_capacity(cols + 1);
+        for c in 0..=cols {
+            let (mut x, mut y) = (c as f64 * sx, r as f64 * sy);
+            if r > 0 && r < rows && c > 0 && c < cols {
+                x += (ctx.rng.next() - 0.5) * sx * distortion;
+                y += (ctx.rng.next() - 0.5) * sy * distortion;
+            }
+            row.push((x, y));
+        }
+        grid.push(row);
+    }
+    let total = rows * cols * 2;
+    let mut out = String::new();
+    for r in 0..rows {
+        for c in 0..cols {
+            let at = (r * cols + c) * 2;
+            let (a, b) = (grid[r][c], grid[r][c + 1]);
+            let (d, e) = (grid[r + 1][c], grid[r + 1][c + 1]);
+            let color = ctx.ramp(at, total);
+            let stroke = if border > 0.0 {
+                format!(r#" stroke="{color}" stroke-width="{border}" stroke-linejoin="bevel""#)
+            } else {
+                String::new()
+            };
+            out += &polygon(&[a, b, d], &format!(r#"fill="{color}"{stroke}"#));
+            out += &polygon(&[b, e, d], &format!(r#"fill="{}"{stroke}"#, ctx.ramp(at + 1, total)));
+        }
+    }
+    out
+}
+
+fn radial(p: &Params, ctx: &mut Ctx) -> String {
+    let count = p.num("count", 3.0, 48.0, 16.0) as usize;
+    let distortion = p.num("distortion", 0.0, 1.0, 0.0);
+    let (cx, cy) = (ctx.w / 2.0, ctx.h / 2.0);
+    let mut out = String::new();
+    if p.text("kind") == "rays" {
+        let step = TAU / count as f64;
+        let reach = ctx.w.hypot(ctx.h);
+        for i in 0..count {
+            let point = |angle: f64| (cx + angle.cos() * reach, cy + angle.sin() * reach);
+            let ray = [(cx, cy), point(i as f64 * step), point((i as f64 + 0.5) * step)];
+            out += &polygon(&ray, &format!(r#"fill="{}" opacity="0.85""#, ctx.ramp(i, count)));
+        }
+    } else {
+        let reach = cx.hypot(cy);
+        for i in (1..=count).rev() {
+            let r = reach * (i as f64 / count as f64).powf(1.2);
+            let color = ctx.ramp(i, count);
+            if distortion > 0.0 {
+                let ring: Vec<Pt> = (0..12)
+                    .map(|k| {
+                        let (sin, cos) = (k as f64 * (TAU / 12.0)).sin_cos();
+                        let r = r + (ctx.rng.next() - 0.5) * r * distortion * 0.3;
+                        (cx + cos * r, cy + sin * r)
+                    })
+                    .collect();
+                out += &polygon(&ring, &format!(r#"fill="{color}" opacity="0.85""#));
+                continue;
+            }
+            let _ = write!(
+                out,
+                r#"<circle cx="{cx}" cy="{cy}" r="{r}" fill="{color}" opacity="0.85"/>"#
+            );
+        }
+    }
+    out
+}
+
+fn axis(x1: f64, y1: f64, x2: f64, y2: f64) -> String {
+    format!(r#"x1="{x1}%" y1="{y1}%" x2="{x2}%" y2="{y2}%""#)
+}
+
+fn gradient(p: &Params, ctx: &mut Ctx) -> String {
+    let stop = |offset, color| Stop { offset, color, opacity: 1.0 };
+    let soft = round(p.num("softness", 0.0, 1.0, 0.8) * 100.0);
+    let stops = [stop(0.0, ctx.ramp(0, 2)), stop(soft, ctx.ramp(1, 2))];
+    let id = if p.text("kind") == "radial" {
+        ctx.gradient("radialGradient", r#"cx="50%" cy="50%" r="70%""#, &stops)
+    } else {
+        let (sin, cos) = (p.num("angle", 0.0, 360.0, 135.0) * PI / 180.0).sin_cos();
+        let at = |v: f64| round(50.0 + v * 50.0);
+        ctx.gradient("linearGradient", &axis(at(-cos), at(-sin), at(cos), at(sin)), &stops)
+    };
+    format!(r#"<rect width="{}" height="{}" fill="url(#d{id})"/>"#, ctx.w, ctx.h)
+}
+
+fn iso_grid(p: &Params, ctx: &mut Ctx) -> String {
+    let cols = p.num("cols", 4.0, 20.0, 8.0) as usize;
+    let extrude = p.num("extrude", 0.0, 1.0, 0.6);
+    let rows = round(cols as f64 * (ctx.h / ctx.w)).clamp(3.0, MAX_ROWS) as usize;
+    let (sx, sy) = (ctx.w / cols as f64, ctx.h / rows as f64);
+    let (start, end) = (ctx.ramp(0, 2), ctx.ramp(1, 2));
+    let stops = [
+        Stop { offset: 0.0, color: start, opacity: 1.0 },
+        Stop { offset: 100.0, color: end.clone(), opacity: 1.0 },
+    ];
+    let id = ctx.gradient("linearGradient", &axis(0.0, 0.0, 100.0, 100.0), &stops);
+    let mut out = String::new();
+    for r in 0..rows {
+        for c in 0..cols {
+            let face = ctx.ramp(r * cols + c, rows * cols);
+            let (x, y) = (c as f64 * sx, r as f64 * sy);
+            let e = (0.2 + ctx.rng.next() * 0.8) * 24.0 * extrude;
+            let cell = format!(r#"<rect x="{x}" y="{y}" width="{sx}" height="{sy}" stroke="{end}""#);
+            if p.on("hollow") {
+                let inset = sx * 0.2;
+                let _ = write!(out, r#"{cell} fill="none"/>"#);
+                // A cell too flat for its frame has no inside.
+                if sy > inset * 2.0 {
+                    let _ = write!(
+                        out,
+                        r#"<rect x="{}" y="{}" width="{}" height="{}" fill="{face}" opacity="0.65"/>"#,
+                        x + inset,
+                        y + inset,
+                        sx - inset * 2.0,
+                        sy - inset * 2.0
+                    );
+                }
+            } else {
+                let _ = write!(out, r#"{cell} fill="url(#d{id})"/>"#);
+                let top = [(x, y), (x + e, y - e), (x + sx + e, y - e), (x + sx, y)];
+                out += &polygon(&top, &format!(r#"fill="{face}" opacity="0.75""#));
+                let side = [(x + sx, y), (x + sx + e, y - e), (x + sx + e, y + sy - e), (x + sx, y + sy)];
+                out += &polygon(&side, r##"fill="#000000" opacity="0.35""##);
+            }
+        }
+    }
+    out
+}
+
+fn field(p: &Params, ctx: &mut Ctx) -> String {
+    let (w, h) = (ctx.w, ctx.h);
+    let bands = round(p.num("bands", 3.0, 12.0, 8.0)) as usize;
+    let blur = p.num("blur", 0.0, 80.0, 32.0) * w / 1080.0;
+    let spread = p.num("spread", 0.0, 1.0, 0.9);
+    let o = 2.0 * blur;
+    let anchor = p.text("anchor");
+    let (along, deep) = if matches!(anchor, "left" | "right") { (h, w) } else { (w, h) };
+    // From (along the anchored edge, depth into the canvas) to the canvas.
+    let place = |(u, v): Pt| match anchor {
+        "top" => (u, v),
+        "left" => (v, u),
+        "right" => (w - v, u),
+        _ => (u, h - v),
+    };
+    let circle = |cx: f64, cy: f64, r: f64| {
+        let (a, b) = (cx - r, cx + r);
+        format!("M{a} {cy}A{r} {r} 0 1 0 {b} {cy}A{r} {r} 0 1 0 {a} {cy}Z")
+    };
+    let mut paths = String::new();
+    for i in 0..bands {
+        let t = i as f64 / bands as f64;
+        let shrink = |max: f64| lerp(max, max * (1.0 - spread), t);
+        let d = match p.text("kind") {
+            // The outermost band is the whole canvas: an outline would leave the corners bare.
+            _ if i == 0 => format!("M{0} {0}H{1}V{2}H{0}Z", -o, w + o, h + o),
+            "waves" => {
+                let frequency = p.num("frequency", 1.0, 8.0, 2.0);
+                let amplitude = p.num("amplitude", 0.0, 1.0, 0.3) * deep / bands as f64;
+                let depth = (deep + o) * (1.0 - t * spread);
+                let phase = ctx.rng.next() * TAU;
+                let mut points = vec![(-o, -o)];
+                points.extend((0..=32).map(|s| {
+                    let u = lerp(-o, along + o, s as f64 / 32.0);
+                    (u, depth + amplitude * ((u / along) * frequency * TAU + phase).sin())
+                }));
+                points.push((along + o, -o));
+                format!("M{}Z", join(&points.into_iter().map(place).collect::<Vec<_>>()))
+            }
+            "blobs" => {
+                let wobble = p.num("wobble", 0.0, 1.0, 0.4);
+                let r = shrink((w.hypot(h) / 2.0 + o) * (1.0 + wobble / 2.0));
+                let points: Vec<Pt> = (0..8)
+                    .map(|k| {
+                        let (sin, cos) = (k as f64 / 8.0 * TAU).sin_cos();
+                        let rr = r * (1.0 + (ctx.rng.next() - 0.5) * wobble * 0.5);
+                        (w / 2.0 + cos * rr, h / 2.0 + sin * rr)
+                    })
+                    .collect();
+                smooth(&points)
+            }
+            "fan" => {
+                let blades = round(p.num("count", 3.0, 16.0, 7.0)) as usize * 2;
+                let r = shrink(along.hypot(deep) + o);
+                let mut points = vec![(along / 2.0, -o)];
+                points.extend((0..=blades).map(|k| {
+                    let (sin, cos) = (PI * (k as f64 / blades as f64)).sin_cos();
+                    let rr = if k % 2 == 1 { r } else { r * 0.75 };
+                    (along / 2.0 - cos * rr, sin * rr - o)
+                }));
+                format!("M{}Z", join(&points.into_iter().map(place).collect::<Vec<_>>()))
+            }
+            "portal" => {
+                let inset = lerp(-o, p.num("inset", 0.0, 1.0, 0.8) * spread * w.min(h) / 2.0, t);
+                let (x1, y1) = (w - inset, h - inset);
+                let side = (x1 - inset).min(y1 - inset);
+                let r = (p.num("radius", 0.0, 1.0, 0.5) * side).min(side / 2.0);
+                let turn = format!("A{r} {r} 0 0 1");
+                format!(
+                    "M{} {inset}H{}{turn} {x1} {}V{}{turn} {} {y1}H{}{turn} {inset} {}V{}{turn} {} {inset}Z",
+                    inset + r,
+                    x1 - r,
+                    inset + r,
+                    y1 - r,
+                    x1 - r,
+                    inset + r,
+                    y1 - r,
+                    inset + r,
+                    inset + r
+                )
+            }
+            _ => {
+                let cx = p.num("centerX", 0.0, 1.0, 0.5) * w;
+                let cy = p.num("centerY", 0.0, 1.0, 0.5) * h;
+                circle(cx, cy, shrink(cx.max(w - cx).hypot(cy.max(h - cy)) + o))
+            }
+        };
+        let _ = write!(paths, r#"<path d="{d}" fill="{}"/>"#, ctx.ramp(i, bands));
+    }
+    if blur <= 0.0 {
+        return paths;
+    }
+    let id = ctx.blur(blur);
+    format!(r#"<g filter="url(#d{id})">{paths}</g>"#)
+}
+
+fn bar_stops(colors: &[String], share: f64, center: bool) -> Vec<Stop> {
+    let last = (colors.len() - 1) as f64;
+    let tenth = |v: f64| round(v * 10.0) / 10.0;
+    let stop = |offset: f64, at: usize, clear: bool| Stop {
+        offset,
+        color: colors[at].clone(),
+        opacity: if clear { 0.0 } else { 1.0 },
+    };
+    let mut out = Vec::new();
+    if center {
+        let half = (share * 0.5).clamp(0.05, 0.5);
+        let start = tenth((0.5 - half) * 100.0);
+        let end = tenth((0.5 + half) * 100.0);
+        if start > 0.0 {
+            out.push(stop(0.0, 0, true));
+        }
+        for s in 0..colors.len() {
+            out.push(stop(tenth(start + s as f64 / last * half * 100.0), s, s == 0 && start > 0.0));
+        }
+        for s in (0..colors.len() - 1).rev() {
+            let t = (last - s as f64) / last;
+            out.push(stop(tenth(50.0 + t * half * 100.0), s, s == 0 && end < 100.0));
+        }
+        if end < 100.0 {
+            out.push(stop(100.0, 0, true));
+        }
+        return out;
+    }
+    let start = tenth((1.0 - share.clamp(0.08, 1.0)) * 100.0);
+    // The empty part of each bar is clear, so the background shows through.
+    if start > 0.0 {
+        out.push(stop(0.0, 0, true));
+    }
+    for s in 0..colors.len() {
+        out.push(stop(tenth(start + s as f64 / last * (100.0 - start)), s, s == 0 && start > 0.0));
+    }
+    out
+}
+
+fn bars(p: &Params, ctx: &mut Ctx) -> String {
+    const SAMPLES: usize = 6;
+    let (w, h) = (ctx.w, ctx.h);
+    let envelope = p.text("envelope");
+    let vertical = p.text("orientation") != "horizontal";
+    let anchor = p.text("anchor");
+    let count = round(p.num("count", 4.0, 32.0, 12.0)) as usize;
+    let spread = p.num("spread", -1.0, 1.0, 0.65);
+    let gap = p.num("gap", 0.0, 0.4, 0.0);
+    let blur = p.num("softness", 0.0, 40.0, 0.0) * w.min(h) / 1080.0;
+    let pad = (blur * 2.0).ceil();
+    let colors: Vec<String> = (0..SAMPLES).map(|s| ctx.ramp(s, SAMPLES)).collect();
+    let strength = spread.abs();
+    let reversed = p.on("flip") != (spread < 0.0);
+    let axis = match (vertical, anchor == "start") {
+        (true, true) => axis(0.0, 100.0, 0.0, 0.0),
+        (true, false) => axis(0.0, 0.0, 0.0, 100.0),
+        (false, true) => axis(100.0, 0.0, 0.0, 0.0),
+        (false, false) => axis(0.0, 0.0, 100.0, 0.0),
+    };
+    let step = (if vertical { w } else { h } + pad * 2.0) / count as f64;
+    let thick = step * (1.0 - gap);
+    // Without a gap, bars overlap a little: no seam between neighbours.
+    let seam = if gap == 0.0 { 0.6 } else { 0.0 };
+    let mut out = String::new();
+    for i in 0..count {
+        let raw = i as f64 / (count - 1) as f64;
+        let u = if reversed { 1.0 - raw } else { raw };
+        let random = ctx.rng.next();
+        let e = match envelope {
+            "crest" => 1.0 - (2.0 * u - 1.0).abs(),
+            "valley" => (2.0 * u - 1.0).abs(),
+            "wave" => 0.5 + 0.5 * (u * TAU - PI / 2.0).sin(),
+            "pulse" => 0.15 + 0.85 * random,
+            _ => u,
+        };
+        let share = if envelope == "flat" {
+            lerp(1.0, 0.55, strength * 0.4)
+        } else {
+            lerp(1.0 - strength * 0.8, 1.0, e)
+        };
+        let stops = bar_stops(&colors, share, anchor == "center");
+        let id = ctx.gradient("linearGradient", &axis, &stops);
+        let at = i as f64 * step + (step - thick) / 2.0 - pad;
+        let size = thick + if i < count - 1 { seam } else { 0.0 };
+        let (x, y, bw, bh) = if vertical {
+            (at, -pad, size, h + ctx.bleed + pad * 2.0)
+        } else {
+            (-pad, at, w + pad * 2.0, size)
+        };
+        let _ = write!(
+            out,
+            r#"<rect x="{x}" y="{y}" width="{bw}" height="{bh}" fill="url(#d{id})"/>"#
+        );
+    }
+    if blur <= 0.0 {
+        return out;
+    }
+    let id = ctx.blur(blur);
+    format!(r#"<g filter="url(#d{id})">{out}</g>"#)
+}
+
+/// The drawing of a `generative` fill for a box of `w` by `h`, as SVG. It is one unit taller than
+/// the box, as the core's: the caller centres it.
+pub fn generative_svg(config: &Value, colors: &ColorContext, w: f32, h: f32) -> String {
+    let id = config.get("generatorId").and_then(Value::as_str).unwrap_or("");
+    let spec = CATALOG.get(id).unwrap_or(&CATALOG["stacked-waves"]);
+    let given = config.get("colors");
+    let color_field = |key: &str| {
+        given.and_then(|c| c.get(key)).or_else(|| spec.get("colors")?.get(key))
+    };
+    // A colour reaches the markup: only what reads as one gets there.
+    let safe = |v: &Value| {
+        colors.resolve_str(v).filter(|s| is_markup_color(s)).map(ToString::to_string)
+    };
+    let mut stops: Vec<String> = color_field("stops")
+        .and_then(Value::as_array)
+        .map(|list| list.iter().filter_map(safe).collect())
+        .unwrap_or_default();
+    if stops.is_empty() {
+        stops = vec!["#3b82f6".into(), "#0f172a".into()];
+    }
+    let word = |key: &str, default: &str| {
+        color_field(key).and_then(Value::as_str).unwrap_or(default).to_string()
+    };
+    let seed = number(config.get("seed")).filter(|s| *s != 0.0).unwrap_or(42.0);
+    let mut ctx = Ctx {
+        w: w as f64,
+        h: h as f64,
+        bleed: 1.0,
+        rng: Mulberry32::new(seed as i64 as u32),
+        defs: String::new(),
+        ids: HashMap::new(),
+        stops,
+        mode: word("mode", "monochrome"),
+        direction: word("direction", "forward"),
+    };
+
+    let mut body = String::new();
+    if given.and_then(|c| c.get("backgroundVisible")).and_then(Value::as_bool) != Some(false)
+        && let Some(bg) = given.and_then(|c| c.get("background")).and_then(safe)
+    {
+        let _ = write!(body, r#"<rect width="100%" height="100%" fill="{bg}"/>"#);
+    }
+    for layer in spec["layers"].as_array().into_iter().flatten() {
+        let p = Params::new(spec, layer, config);
+        let marks = match layer["primitive"].as_str() {
+            Some("scatter") => scatter(&p, &mut ctx),
+            Some("blob") => blob(&p, &mut ctx),
+            Some("mesh") => mesh(&p, &mut ctx),
+            Some("radial") => radial(&p, &mut ctx),
+            Some("gradient") => gradient(&p, &mut ctx),
+            Some("iso-grid") => iso_grid(&p, &mut ctx),
+            Some("field") => field(&p, &mut ctx),
+            Some("bars") => bars(&p, &mut ctx),
+            _ => layer_stack(&p, &mut ctx),
+        };
+        let mut attrs = String::new();
+        if let Some(blend) = layer["blend"].as_str() {
+            let _ = write!(attrs, r#" style="mix-blend-mode:{blend}""#);
+        }
+        if let Some(opacity) = layer["opacity"].as_f64() {
+            let _ = write!(attrs, r#" opacity="{opacity}""#);
+        }
+        if let Some(px) = layer["blur"].as_f64() {
+            let _ = write!(attrs, r#" filter="url(#d{})""#, ctx.blur(px));
+        }
+        let _ = write!(body, "<g{attrs}>{marks}</g>");
+    }
+    if let Some(grain) = spec["grain"].as_f64() {
+        ctx.defs += r#"<filter id="noise"><feTurbulence type="fractalNoise" baseFrequency="0.8" numOctaves="3"/></filter><pattern id="grain" width="128" height="128" patternUnits="userSpaceOnUse"><rect width="128" height="128" filter="url(#noise)"/></pattern>"#;
+        let _ = write!(body, r#"<rect width="100%" height="100%" fill="url(#grain)" opacity="{grain}"/>"#);
+    }
+    let tall = ctx.h + ctx.bleed;
+    format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{tall}" viewBox="0 0 {w} {tall}"><defs>{}</defs>{body}</svg>"#,
+        ctx.defs
+    )
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used, clippy::unwrap_used, clippy::panic)]
+mod tests {
+    use super::*;
+    use resvg::usvg::roxmltree::{Document, Node};
+
+    /// The box of the points and control points of a mark, moved by its group.
+    fn box_of(node: Node<'_, '_>) -> [f64; 4] {
+        let n = |k: &str| node.attribute(k).map_or(0.0, |v| v.parse::<f64>().unwrap());
+        let mut pts: Vec<Pt> = Vec::new();
+        match node.tag_name().name() {
+            "circle" => {
+                pts.push((n("cx") - n("r"), n("cy") - n("r")));
+                pts.push((n("cx") + n("r"), n("cy") + n("r")));
+            }
+            "rect" => {
+                pts.push((n("x"), n("y")));
+                pts.push((n("x") + n("width"), n("y") + n("height")));
+            }
+            _ => {
+                let d = node.attribute("d").unwrap();
+                let (mut x, mut y) = (0.0, 0.0);
+                for (at, cmd) in d.match_indices(|c: char| "MLHVCQA".contains(c)) {
+                    let rest = &d[at + 1..];
+                    let end = rest.find(|c: char| c.is_ascii_uppercase()).unwrap_or(rest.len());
+                    let v: Vec<f64> = rest[..end]
+                        .split([' ', ','])
+                        .filter(|s| !s.is_empty())
+                        .map(|s| s.parse().unwrap())
+                        .collect();
+                    match cmd {
+                        "H" => x = v[0],
+                        "V" => y = v[0],
+                        "A" => {
+                            if v[3] == 1.0 {
+                                pts.extend([(x, y - v[0]), (x, y + v[0])]);
+                            }
+                            (x, y) = (v[5], v[6]);
+                        }
+                        _ => {
+                            pts.extend(v.chunks(2).map(|p| (p[0], p[1])));
+                            (x, y) = *pts.last().unwrap();
+                        }
+                    }
+                    pts.push((x, y));
+                }
+            }
+        }
+        let moved = node.parent().and_then(|g| g.attribute("transform")).map_or((0.0, 0.0), |t| {
+            let (a, b) = t["translate(".len()..t.len() - 1].split_once(", ").unwrap();
+            (a.parse::<f64>().unwrap(), b.parse::<f64>().unwrap())
+        });
+        let edge = |pick: fn(f64, f64) -> f64, of: fn(&Pt) -> f64, start| {
+            pts.iter().map(of).fold(start, pick)
+        };
+        [
+            edge(f64::min, |p| p.0, f64::MAX) + moved.0,
+            edge(f64::min, |p| p.1, f64::MAX) + moved.1,
+            edge(f64::max, |p| p.0, f64::MIN) + moved.0,
+            edge(f64::max, |p| p.1, f64::MIN) + moved.1,
+        ]
+    }
+
+    fn close(a: f64, b: f64, by: f64, what: &str) {
+        assert!((a - b).abs() <= by, "{what}: {a} is not {b}");
+    }
+
+    #[test]
+    fn draws_what_the_cases_shared_with_the_other_players_say() {
+        let cases: Value =
+            serde_json::from_str(include_str!("../tests/data/generative-cases.json")).unwrap();
+        let (w, h) = (cases["width"].as_f64().unwrap(), cases["height"].as_f64().unwrap());
+        let colors = ColorContext::from_document(&Value::Null, None);
+        for case in cases["cases"].as_array().unwrap() {
+            let name = case["config"].to_string();
+            let svg = generative_svg(&case["config"], &colors, w as f32, h as f32);
+            let doc = Document::parse(&svg).unwrap();
+            let by_id = |url: &str| {
+                let id = &url["url(#".len()..url.len() - 1];
+                doc.descendants().find(|n| n.attribute("id") == Some(id)).unwrap()
+            };
+            let layers: Vec<Node<'_, '_>> =
+                doc.root_element().children().filter(|n| n.has_tag_name("g")).collect();
+            let expected = case["layers"].as_array().unwrap();
+            assert_eq!(layers.len(), expected.len(), "{name}");
+            for (layer, want) in layers.iter().zip(expected) {
+                let style = layer.attribute("style").and_then(|s| s.split(':').nth(1));
+                assert_eq!(style, want["blend"].as_str(), "{name}");
+                assert_eq!(number(layer.attribute("opacity").map(Value::from).as_ref()), want["opacity"].as_f64(), "{name}");
+                let blur = layer.descendants().find_map(|n| n.attribute("filter")).map(|f| {
+                    by_id(f).first_child().unwrap().attribute("stdDeviation").unwrap().parse::<f64>().unwrap()
+                });
+                close(blur.unwrap_or(0.0), want["blur"].as_f64().unwrap_or(0.0), 0.051, &name);
+
+                let mut marks: Vec<Node<'_, '_>> =
+                    layer.descendants().filter(|n| n.attribute("fill").is_some()).collect();
+                assert_eq!(marks.len() as u64, want["count"].as_u64().unwrap(), "{name}");
+                if marks.len() > 10 {
+                    marks.drain(5..marks.len() - 5);
+                }
+                for (mark, want) in marks.iter().zip(want["marks"].as_array().unwrap()) {
+                    for (got, want) in box_of(*mark).iter().zip(want["box"].as_array().unwrap()) {
+                        close(*got, want.as_f64().unwrap(), 0.06, &name);
+                    }
+                    let alpha = mark.attribute("opacity").map_or(1.0, |v| v.parse().unwrap());
+                    close(alpha, want["alpha"].as_f64().unwrap_or(1.0), 1e-9, &name);
+                    assert_eq!(mark.attribute("stroke").map(str::to_lowercase).as_deref(), want["stroke"].as_str().map(str::to_lowercase).as_deref(), "{name}");
+                    let fill = mark.attribute("fill").unwrap();
+                    match &want["fill"] {
+                        Value::Null => assert_eq!(fill, "none", "{name}"),
+                        Value::String(color) => assert!(fill.eq_ignore_ascii_case(color), "{name}: {fill} {color}"),
+                        ramp => {
+                            let node = by_id(fill);
+                            let keys: &[&str] = if ramp["kind"] == "linear" { &["x1", "y1", "x2", "y2"] } else { &["cx", "cy", "r"] };
+                            for (key, want) in keys.iter().zip(ramp["axis"].as_array().unwrap()) {
+                                let got = node.attribute(*key).unwrap().trim_end_matches('%').parse().unwrap();
+                                close(got, want.as_f64().unwrap(), 1e-9, &name);
+                            }
+                            let stops: Vec<_> = node.children().collect();
+                            assert_eq!(stops.len(), ramp["stops"].as_array().unwrap().len(), "{name}");
+                            for (stop, want) in stops.iter().zip(ramp["stops"].as_array().unwrap()) {
+                                let at = stop.attribute("offset").unwrap().trim_end_matches('%').parse().unwrap();
+                                close(at, want[0].as_f64().unwrap(), 1e-9, &name);
+                                assert!(stop.attribute("stop-color").unwrap().eq_ignore_ascii_case(want[1].as_str().unwrap()), "{name}");
+                                close(stop.attribute("stop-opacity").unwrap().parse().unwrap(), want[2].as_f64().unwrap(), 1e-9, &name);
+                            }
+                        }
                     }
                 }
             }
-            "peak" => {
-                for &(px, py) in &pts[1..] {
-                    let _ = write!(d, " L {px} {py}");
-                }
-            }
-            "zigzag" => {
-                for p in 0..pts.len() - 1 {
-                    let (p1, p2) = (pts[p], pts[p + 1]);
-                    let mid_x = (p1.0 + p2.0) / 2.0
-                        + if is_vertical { 0.0 } else if l % 2 == 0 { 30.0 } else { -30.0 };
-                    let mid_y = (p1.1 + p2.1) / 2.0
-                        + if is_vertical { if l % 2 == 0 { 30.0 } else { -30.0 } } else { 0.0 };
-                    let _ = write!(d, " L {mid_x} {mid_y} L {} {}", p2.0, p2.1);
-                }
-            }
-            _ => {
-                for p in 0..pts.len() - 1 {
-                    let (p1, p2) = (pts[p], pts[p + 1]);
-                    let cpx = p1.0 + (p2.0 - p1.0) * 0.5;
-                    let _ = write!(d, " C {cpx} {}, {cpx} {}, {} {}", p1.1, p2.1, p2.0, p2.1);
+            assert_eq!(svg.contains("url(#grain)"), case.get("grain").is_some(), "{name}");
+        }
+    }
+
+    /// The shared cases leave the waves out: these come from the core, made with a script.
+    #[test]
+    fn waves_peaks_and_steps_are_the_core_s() {
+        let cases: Value =
+            serde_json::from_str(include_str!("../tests/data/layer-stack-cases.json")).unwrap();
+        let colors = ColorContext::from_document(&Value::Null, None);
+        for case in cases.as_array().unwrap() {
+            let svg = generative_svg(&case["config"], &colors, 200.0, 300.0);
+            let doc = Document::parse(&svg).unwrap();
+            let got: Vec<_> = doc.descendants().filter(|n| n.has_tag_name("path")).collect();
+            let want = case["paths"].as_array().unwrap();
+            assert_eq!(got.len(), want.len());
+            for (path, want) in got.iter().zip(want) {
+                assert_eq!(path.attribute("fill"), want[0].as_str());
+                let words = |d: &str| -> Vec<String> {
+                    d.split([' ', ',']).filter(|w| !w.is_empty()).map(Into::into).collect()
+                };
+                let (a, b) = (words(path.attribute("d").unwrap()), words(want[1].as_str().unwrap()));
+                assert_eq!(a.len(), b.len(), "{}", case["config"]);
+                for (a, b) in a.iter().zip(&b) {
+                    match (a.parse::<f64>(), b.parse::<f64>()) {
+                        (Ok(x), Ok(y)) => close(x, y, 0.006, &case["config"].to_string()),
+                        _ => assert_eq!(a, b),
+                    }
                 }
             }
         }
+    }
 
-        if l > 0 {
-            let prev = &all_points[l - 1];
-            let dy = if anchor == "bottom" { bleed } else if anchor == "top" { -bleed } else { 0.0 };
-            let dx = if anchor == "right" { bleed } else if anchor == "left" { -bleed } else { 0.0 };
-            for &(px, py) in prev.iter().rev() {
-                let _ = write!(d, " L {} {}", px + dx, py + dy);
+    #[test]
+    fn hostile_values_neither_hang_nor_leave_the_markup() {
+        let colors = ColorContext::from_document(&Value::Null, None);
+        for id in CATALOG.as_object().unwrap().keys() {
+            let config = serde_json::json!({
+                "generatorId": id, "seed": -1e300,
+                "params": { "count": 1e300, "layers": "x", "cols": -5, "sizeMin": 1e300 },
+                "colors": { "stops": ["\"/><image href=\"a"], "background": "rgba(0,0,0,1,\"/><image/>)" },
+            });
+            for (w, h) in [(1.0, 100_000.0), (100_000.0, 1.0)] {
+                let svg = generative_svg(&config, &colors, w, h);
+                assert!(!svg.contains("image"));
+                assert!(Document::parse(&svg).is_ok(), "{id}");
             }
-        } else if anchor == "bottom" {
-            let _ = write!(d, " L {width} {} L 0 {}", height + bleed, height + bleed);
-        } else if anchor == "top" {
-            let _ = write!(d, " L {width} {} L 0 {}", -bleed, -bleed);
-        } else if anchor == "right" {
-            let _ = write!(d, " L {} {height} L {} 0", width + bleed, width + bleed);
-        } else {
-            let _ = write!(d, " L {} {height} L {} 0", -bleed, -bleed);
         }
-        d.push_str(" Z");
-        let _ = write!(
-            markup,
-            r#"<path d="{d}" fill="{color}" stroke="{color}" stroke-width="0.5" stroke-linejoin="round" stroke-linecap="round" />"#
-        );
     }
-
-    let svg = format!(
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{width}" height="{height}" viewBox="0 0 {width} {height}">{markup}</svg>"#
-    );
-    let opt = resvg::usvg::Options::default();
-    let Ok(tree) = resvg::usvg::Tree::from_str(&svg, &opt) else {
-        return;
-    };
-    let Some(mut tmp) = Pixmap::new(pixmap.width(), pixmap.height()) else {
-        return;
-    };
-    let mut pmut = tmp.as_mut();
-    resvg::render(&tree, transform, &mut pmut);
-
-    let mut mask = Mask::new(pixmap.width(), pixmap.height());
-    if let Some(m) = mask.as_mut() {
-        m.fill_path(path, FillRule::Winding, true, transform);
-    }
-    let pp = PixmapPaint {
-        opacity: opacity.clamp(0.0, 1.0),
-        blend_mode: blend,
-        ..PixmapPaint::default()
-    };
-    pixmap.draw_pixmap(0, 0, tmp.as_ref(), &pp, Transform::identity(), mask.as_ref());
 }

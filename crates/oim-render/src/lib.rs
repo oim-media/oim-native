@@ -11,6 +11,7 @@ mod animate;
 mod artistic;
 mod color;
 mod effects;
+mod fill;
 mod generative;
 mod geometry;
 mod paint;
@@ -23,14 +24,14 @@ use crate::color::ColorContext;
 use crate::effects::{
     apply_image_filters, apply_layer_filters, has_layer_filters, pixel_offset,
 };
+use crate::fill::{paint_fill, painting_order};
 use crate::geometry::{
     apply_mask_layer, build_shape_path, paint_backdrop, paint_shape, paint_shape_masked,
     render_svg_paths, round_corners,
 };
 use crate::paint::{
-    build_paint, decode_data_uri_pixmap_cached, decode_png_pixmap, draw_picture,
-    paint_image_fill, parse_blend_mode,
-    pixmap_to_straight_rgba, pixmap_to_straight_rgba_into, resolve_resource,
+    decode_data_uri_pixmap_cached, decode_png_pixmap, draw_picture,
+    paint_image_fill, parse_blend_mode, pixmap_to_straight_rgba, pixmap_to_straight_rgba_into, resolve_resource,
 };
 use crate::text::{TextLayerCache, build_font_system, render_text_layer};
 use cosmic_text::{FontSystem, SwashCache};
@@ -41,7 +42,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
-use tiny_skia::{FillRule, FilterQuality, PathBuilder, Pixmap, PixmapPaint, Rect, Transform};
+use tiny_skia::{BlendMode, FilterQuality, PathBuilder, Pixmap, PixmapPaint, Rect, Transform};
 
 pub use oim::{DEFAULT_LANGUAGE, OimError, ReeditPermission, SecurityStatus};
 
@@ -304,7 +305,7 @@ impl OimDocument {
 
         let resources = self.metadata.get("resources");
 
-        // Paint canvas background fills (CSS stack order: last fill at bottom, fills[0] on top)
+        // Paint canvas background fills (as listed, first at the bottom)
         // unless an `oim:base` layer carries the baked canvas.
         // Cached at (out_w, out_h, letterbox, palette) so animation frames memcpy in <1 ms.
         let palette_key = options.palette.as_deref().unwrap_or("").to_string();
@@ -333,8 +334,7 @@ impl OimDocument {
                 let path = PathBuilder::from_rect(rect);
                 let cw = self.canvas_width as f32;
                 let ch = self.canvas_height as f32;
-                for raw_fill in fills.iter().rev() {
-                    let fill = resolve_resource(raw_fill, resources);
+                for fill in painting_order(fills, resources) {
                     if fill.get("kind").and_then(Value::as_str) == Some("image") {
                         if let Some(uri) = fill.get("src").and_then(Value::as_str) {
                             let op = fill.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
@@ -346,8 +346,9 @@ impl OimDocument {
                                 paint_image_fill(&mut bg_pm, fill, cw, ch, root_tf, 1.0);
                             }
                         }
-                    } else if let Some(paint) = build_paint(fill, &colors, cw, ch, 1.0) {
-                        bg_pm.fill_path(&path, &paint, FillRule::Winding, root_tf, None);
+                    } else {
+                        let normal = BlendMode::SourceOver;
+                        paint_fill(&mut bg_pm, &path, fill, &colors, (cw, ch), root_tf, 1.0, normal, None);
                     }
                 }
                 pixmap.data_mut().copy_from_slice(bg_pm.data());
@@ -672,6 +673,7 @@ impl OimDocument {
                             let is_single_frame = paths.is_some_and(|ps| {
                                 ps.len() == 1
                                     && ps[0].get("fill").is_none()
+                                    && ps[0].get("fillGradient").is_none()
                                     && ps[0].get("stroke").is_none()
                             });
                             if is_single_frame
@@ -681,9 +683,7 @@ impl OimDocument {
                                     pixmap, geom, layer, colors, resources, w, h, tf, opacity,
                                 );
                             } else {
-                                let fills =
-                                    layer.get("fills").and_then(Value::as_array).map(Vec::as_slice);
-                                render_svg_paths(pixmap, geom, fills, colors, w, h, tf, opacity);
+                                render_svg_paths(pixmap, geom, layer, colors, w, h, tf, opacity);
                             }
                         }
                         Some("preset") => {

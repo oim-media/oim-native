@@ -20,8 +20,6 @@ const KNOWN_GAPS: &[(&str, f64)] = &[
     ("text-decorations", 3.0),
     ("svg-path-dash", 2.5),
     ("svg-path-dash-zero", 6.0),
-    ("pattern-spread", 14.0),
-    ("svg-fill-gradient", 20.0),
 ];
 
 fn vectors() -> PathBuf {
