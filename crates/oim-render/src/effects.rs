@@ -15,6 +15,15 @@ const BOX_BLUR_FROM_SIGMA: f32 = 6.0;
 /// The radius comes from the file: without a limit, a huge one would hang the reader.
 const MAX_SIGMA: f32 = 500.0;
 
+/// A layer needs two or three; the file says how many, and each costs a blur.
+const MAX_LAYER_FILTERS: usize = 16;
+
+/// An offset that comes from the file, in whole pixels. Farther than any canvas is far enough:
+/// tiny-skia panics when a position plus a width does not fit in an `i32`.
+pub fn pixel_offset(v: f32) -> i32 {
+    v.round().clamp(-1e6, 1e6) as i32
+}
+
 /// Apply a Gaussian blur with standard deviation `sigma` (in pixels) in-place on a
 /// premultiplied `RGBA8` `tiny_skia::Pixmap`. Only the part of the pixmap that the
 /// painted pixels can reach is touched.
@@ -209,7 +218,7 @@ fn drop_shadow(pixmap: &mut Pixmap, dx: f32, dy: f32, sigma: f32, color: Color) 
         return;
     };
     let copy = PixmapPaint::default();
-    let (dx, dy) = (dx.round() as i32, dy.round() as i32);
+    let (dx, dy) = (pixel_offset(dx), pixel_offset(dy));
     shadow.draw_pixmap(dx, dy, pixmap.as_ref(), &copy, Transform::identity(), None);
     let ink = color.premultiply();
     let ink = [ink.red(), ink.green(), ink.blue(), ink.alpha()];
@@ -239,6 +248,7 @@ pub fn apply_layer_filters(
         .and_then(Value::as_array)?
         .iter()
         .filter(|fx| is_layer_filter(fx, is_text))
+        .take(MAX_LAYER_FILTERS)
         .collect();
 
     let margin: f32 = filters
@@ -553,6 +563,28 @@ mod tests {
             { "kind": "glow", "radius": 1e300 }, { "kind": "blur", "radius": 1e300 }] });
         let done = apply_layer_filters(&dot, &layer, false, &colors(), Transform::identity());
         assert_eq!(done.map(|(x, y, p)| (x, y, p.width())), Some((0, 0, 20)));
+
+        for far in [1e10, -1e10] {
+            let layer = serde_json::json!({ "effects": [{ "kind": "shadow", "x": far, "color": "#f00" }] });
+            let (_, _, out) =
+                apply_layer_filters(&dot, &layer, false, &colors(), Transform::identity()).expect("painted");
+            assert_eq!(out.pixel(5, 5).map(|p| (p.red(), p.alpha())), Some((0, 255)));
+        }
+
+        // Only the first ones count: 17 blurs leave the same as 16.
+        let blurs = |n: usize| {
+            let effects = vec![serde_json::json!({ "kind": "blur", "radius": 1 }); n];
+            let layer = serde_json::json!({ "effects": effects });
+            let mut dot = Pixmap::new(60, 60).expect("pixmap");
+            let rect = tiny_skia::Rect::from_xywh(25.0, 25.0, 10.0, 10.0).expect("rect");
+            dot.fill_rect(rect, &tiny_skia::Paint::default(), Transform::identity(), None);
+            let done = apply_layer_filters(&dot, &layer, false, &colors(), Transform::identity());
+            let (left, top, out) = done.expect("painted");
+            out.pixel((30 - left) as u32, (30 - top) as u32).map(|p| p.alpha())
+        };
+        assert_ne!(blurs(15), blurs(16));
+        assert_eq!(blurs(16), blurs(17));
+        assert_eq!(pixel_offset(f32::NAN), 0);
     }
 
     #[test]

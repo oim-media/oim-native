@@ -20,7 +20,9 @@ mod woff;
 use crate::animate::{evaluate_layer_animation, has_animations, hit_test_layers};
 use crate::artistic::{ArtisticCache, build_svg_fontdb, render_artistic_text_layer};
 use crate::color::ColorContext;
-use crate::effects::{apply_image_filters, apply_layer_filters, has_layer_filters};
+use crate::effects::{
+    apply_image_filters, apply_layer_filters, has_layer_filters, pixel_offset,
+};
 use crate::geometry::{
     apply_mask_layer, build_shape_path, paint_backdrop, paint_shape, paint_shape_masked,
     render_svg_paths, round_corners,
@@ -648,7 +650,7 @@ impl OimDocument {
                         let upright =
                             tf.kx.abs() < 1e-4 && tf.ky.abs() < 1e-4 && tf.sx > 0.0 && tf.sy > 0.0;
                         let (left, top, place) = if upright {
-                            (tf.tx.round() as i32, tf.ty.round() as i32, Transform::identity())
+                            (pixel_offset(tf.tx), pixel_offset(tf.ty), Transform::identity())
                         } else {
                             (0, 0, tf.pre_scale(w / dst_w as f32, h / dst_h as f32))
                         };
