@@ -21,6 +21,7 @@ pub fn parse_blend_mode(blend: Option<&str>) -> BlendMode {
         Some("multiply") => BlendMode::Multiply,
         Some("screen") => BlendMode::Screen,
         Some("overlay") => BlendMode::Overlay,
+        Some("soft-light") => BlendMode::SoftLight,
         Some("darken") => BlendMode::Darken,
         Some("lighten") => BlendMode::Lighten,
         Some("color-dodge") => BlendMode::ColorDodge,

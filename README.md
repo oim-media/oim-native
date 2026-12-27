@@ -112,6 +112,7 @@ three that do not (`text-decorations`, `svg-path-dash`, `svg-path-dash-zero`) ar
 - **All 22 canonical preset shapes** (`burst`, `star`, `cloud`, `arch`, `heart`, `pill`, `bubble`, etc.), rounded rects, ellipses, linear/radial/conic gradients + named presets, strokes, blend modes, and SVG paths (`resvg`)
 - **Animated icons** (`lottie` layers made of paths, strokes, fills and trims, as OIM Studio writes them). A Lottie file with anything else is not drawn
 - **The 27 generated backgrounds** and the **patterns** of the specification, stored tiles included. Figures written with letters or an emoji use the font of the system, as the web does. Patterns move as the file says
+- **Texture effects** (the 8 presets of the specification: film grain, paper, dots, lines…), with their blend, intensity, scale and colour
 - **Masks** (`window` and `cutout`), **palettes / modes** (`light`, `dark`, variable bindings)
 - **Gaussian blur** (layers and drop shadows) and the **15 named image filters** of the specification, with `brightness`, `contrast`, `saturate`, `hueRotate` and `blur`, on pictures and on what is behind a layer (which also takes `duotone`)
 - **Keyframe animations & hit-testing** (`RenderOptions.time_ms` / `oim_render_rgba_at` with cubic-bezier easing, `oim_has_animations`, and `oim_hit_test`)

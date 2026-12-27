@@ -70,6 +70,10 @@ fn nearest_face<'a>(
     attrs
 }
 
+/// The size of the space that holds the room of a highlight, and the widest room.
+const ROOM_SIZE: f32 = 0.1;
+const MAX_ROOM: f32 = 1000.0;
+
 /// Letters `em` further apart. As in CSS, they are then never joined in a ligature.
 fn spaced(attrs: Attrs<'_>, em: f32) -> Attrs<'_> {
     if em == 0.0 || !em.is_finite() {
@@ -339,9 +343,24 @@ pub fn render_text_layer(
         segments.retain(|(seg, _)| !seg.is_empty());
     }
 
+    // The room a highlight leaves on each side of its words, held by a space that keeps to them.
+    let highlight_room = |key: &Option<String>| {
+        let highlight = marks_map?.get(key.as_ref()?)?.get("highlight")?;
+        let room = highlight.get("paddingX").and_then(Value::as_f64).unwrap_or(4.0) as f32;
+        (highlight.get("enabled").and_then(Value::as_bool) != Some(false) && room > 0.0).then_some(room)
+    };
+    let segments: Vec<(String, Option<String>, Option<f32>)> = segments
+        .into_iter()
+        .flat_map(|(seg, key)| {
+            let room = highlight_room(&key).filter(|_| !seg.is_empty());
+            let side = room.map(|r| ("\u{a0}".to_string(), None, Some(r.min(MAX_ROOM))));
+            [side.clone(), Some((seg, key, None)), side].into_iter().flatten()
+        })
+        .collect();
+
     let mut mark_byte_ranges: Vec<(usize, usize, String)> = Vec::new();
     let mut plain_text = String::new();
-    for (seg, mk) in &segments {
+    for (seg, mk, _) in &segments {
         let start = plain_text.len();
         plain_text.push_str(seg);
         let end = plain_text.len();
@@ -525,8 +544,13 @@ pub fn render_text_layer(
     if !mark_byte_ranges.is_empty() {
         let rich: Vec<(&str, Attrs)> = segments
             .iter()
-            .map(|(seg, mark_key)| {
+            .map(|(seg, mark_key, room)| {
                 let mut a = base_attrs.clone();
+                if let Some(room) = room {
+                    // As good as no letter, all of it spacing.
+                    let sliver = Metrics::new(ROOM_SIZE, line_height * scale);
+                    return (seg.as_str(), a.metrics(sliver).letter_spacing(room * scale / ROOM_SIZE));
+                }
                 let mark = mark_key.as_ref().and_then(|key| marks_map?.get(key));
                 let on = |key| mark.and_then(|m| m.get(key)).and_then(Value::as_bool) == Some(true);
                 if let Some(family) = explicit_family
@@ -591,6 +615,11 @@ pub fn render_text_layer(
     if let Some(marks) = marks_map
         && !mark_byte_ranges.is_empty()
     {
+        // Where each line starts in the text: its letters count from there.
+        let mut line_starts = vec![0];
+        for (i, line) in buffer.lines.iter().enumerate() {
+            line_starts.push(line_starts[i] + line.text().len() + line.ending().as_str().len());
+        }
         for (m_start, m_end, m_key) in &mark_byte_ranges {
             let Some(hl) = marks.get(m_key).and_then(|m| m.get("highlight")) else {
                 continue;
@@ -631,19 +660,28 @@ pub fn render_text_layer(
             for run in buffer.layout_runs() {
                 let mut x0 = f32::INFINITY;
                 let mut x1 = f32::NEG_INFINITY;
+                let mut font = None;
+                let from = line_starts.get(run.line_i).copied().unwrap_or(0);
                 for g in run.glyphs {
-                    if g.end > *m_start && g.start < *m_end {
+                    if from + g.end > *m_start && from + g.start < *m_end {
                         x0 = x0.min(g.x);
                         x1 = x1.max(g.x + g.w);
+                        font = font.or(Some(g.font_id));
                     }
                 }
                 if x1 > x0 {
-                    let (top, height) = if is_underline_thick {
-                        let h = font_size * scale * 0.4;
-                        (body_offset_y + run.line_top + run.line_height - h, h)
-                    } else {
-                        ((body_offset_y + run.line_top - pad_y).max(0.0), run.line_height + pad_y * 2.0)
-                    };
+                    // As in CSS, as tall as the font and not as the line.
+                    let font = font.and_then(|id| font_system.get_font(id));
+                    let (above, below) = font.map_or((0.8, 0.2), |font| {
+                        let m = font.as_swash().metrics(&[]);
+                        let em = f32::from(m.units_per_em.max(1));
+                        (m.ascent / em, m.descent / em)
+                    });
+                    let em = font_size * scale;
+                    let base = body_offset_y + run.line_y;
+                    let bottom = base + below * em + pad_y;
+                    let top = if is_underline_thick { bottom - em * 0.4 } else { base - above * em - pad_y };
+                    let (top, height) = (top.max(0.0), bottom - top.max(0.0));
                     let rx = (body_offset_x + x0 - pad_x).max(0.0);
                     let rw = (x1 - x0) + pad_x * 2.0;
                     if let Some(path) = rounded_rect_path(rx, top, rw, height, border_radius) {
@@ -1147,6 +1185,58 @@ mod tests {
             assert!(right(content, -5.0).abs_diff(right(content, 0.0) - 30) <= 1, "{content}");
         }
         assert_eq!(right("Similar", 1e300), right("Similar", 0.0));
+    }
+
+    /// The box of what a highlighted text paints in green, its highlight, and in red, its letters.
+    fn highlighted(content: &str, highlight: Value) -> [[usize; 4]; 2] {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(include_bytes!("../tests/data/fraunces.ttf").to_vec());
+        let mut highlight = highlight;
+        highlight["color"] = json!("#00ff00");
+        let layer = json!({
+            "text": { "content": content, "font": { "family": "Fraunces", "size": 30 },
+                "lineHeight": 1.5, "marks": { "h": { "highlight": highlight } } },
+            "fills": [{ "kind": "color", "value": "#ff0000" }],
+        });
+        let (_, pixels) = paint(db, &layer);
+        [1, 0].map(|channel| {
+            let ink = pixels.chunks(4).enumerate().filter(|(_, p)| p[channel] > 200);
+            ink.fold([usize::MAX, usize::MAX, 0, 0], |b, (i, _)| {
+                let (x, y) = (i % 400, i / 400);
+                [b[0].min(x), b[1].min(y), b[2].max(x), b[3].max(y)]
+            })
+        })
+    }
+
+    #[test]
+    fn a_highlight_makes_room_for_itself() {
+        let box_ = |pad: f64| json!({ "style": "box", "paddingX": pad, "paddingY": 0 });
+        let [tight, letters] = highlighted("ma{h}ss{/h}il", box_(0.0));
+        let [wide, moved] = highlighted("ma{h}ss{/h}il", box_(20.0));
+        // It starts where it did, is 40 wider, and what follows goes 40 further.
+        assert!(wide[0].abs_diff(tight[0]) <= 1, "{wide:?} {tight:?}");
+        assert!(wide[2].abs_diff(tight[2] + 40) <= 1, "{wide:?} {tight:?}");
+        assert!(moved[2].abs_diff(letters[2] + 40) <= 1, "{moved:?} {letters:?}");
+        // As tall as the font, not as the line of 45; the padding goes around it.
+        let height = |b: [usize; 4]| b[3] - b[1] + 1;
+        assert!((35..=40).contains(&height(tight)), "{tight:?}");
+        let [padded, _] = highlighted("ma{h}ss{/h}il", json!({ "style": "box", "paddingY": 3 }));
+        assert_eq!(height(padded), height(tight) + 6);
+        assert_eq!(padded[2] - padded[0], tight[2] - tight[0] + 8);
+        // A thick underline is at the foot of the same box, 0.4 of the letter's size tall.
+        let [line, _] = highlighted("ma{h}ss{/h}il", json!({ "style": "underline-thick", "paddingY": 0 }));
+        assert!(line[3].abs_diff(tight[3]) <= 1 && height(line).abs_diff(12) <= 1, "{line:?} {tight:?}");
+    }
+
+    #[test]
+    fn a_highlight_after_a_line_break_is_on_its_own_words() {
+        let highlight = json!({ "style": "box", "paddingX": 0 });
+        let [alone, _] = highlighted("{h}mass{/h}", highlight.clone());
+        let [second, _] = highlighted("ill\n{h}mass{/h}", highlight.clone());
+        assert_eq!((second[0], second[2]), (alone[0], alone[2]));
+        assert!(second[1] > 40);
+        let [first, _] = highlighted("{h}ill{/h}\nmass", highlight);
+        assert!(first[3] < 50, "{first:?}");
     }
 
     /// How many pixels of a text with that fill and those extras are mostly red, green and blue.
