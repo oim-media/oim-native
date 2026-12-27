@@ -33,6 +33,7 @@ typedef struct OimDoc OimDoc;
 /**
  * Open and cryptographically verify an .oim.png file from memory.
  * Refuses tampered files (returns NULL with *out_status = OIM_ERR_REFUSED).
+ * An unsigned file opens as its plain picture, with none of its layers.
  */
 OimDoc* oim_open_bytes(const uint8_t* data, size_t len, OimStatus* out_status);
 

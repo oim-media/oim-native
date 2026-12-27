@@ -20,6 +20,10 @@ homepage = "https://oim.media"
 unwrap_used = "deny"
 expect_used = "deny"
 
+# The picture tests render every canonical vector: minutes without optimisation, seconds with it.
+[profile.test]
+opt-level = 2
+
 [profile.release]
 lto = "thin"
 codegen-units = 1

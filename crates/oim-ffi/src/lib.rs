@@ -88,7 +88,8 @@ fn open_internal(
     }
 }
 
-/// Open and cryptographically verify an `.oim.png` document from memory.
+/// Open and cryptographically verify an `.oim.png` document from memory. An altered file is
+/// refused; an unsigned one opens as its plain picture, with none of its layers.
 ///
 /// # Safety
 /// `data` must point to `len` readable bytes. `out_status` may be NULL.

@@ -6,6 +6,7 @@
 *.pyc
 *.png
 !tests/fixtures/*.png
+!tests/vectors/**/*.png
 !bindings/dotnet/Oim.Native/icon.png
 .DS_Store
 Thumbs.db

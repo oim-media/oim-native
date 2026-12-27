@@ -6,7 +6,7 @@
 [![pypi](https://img.shields.io/pypi/v/oim-render)](https://pypi.org/project/oim-render/)
 [![release](https://img.shields.io/github/v/release/oim-media/oim-native?label=release)](https://github.com/oim-media/oim-native/releases)
 [![binary](https://img.shields.io/badge/liboim-~5%20MB%20%C2%B7%200%20WebView-f59e0b)](https://github.com/oim-media/oim-native/releases)
-[![parity](https://img.shields.io/badge/OIM%202.0%20parity-48%2F48%20vectors%20(100%25)-10b981)](crates/oim-render/examples/parity_render.rs)
+[![parity](https://img.shields.io/badge/OIM%202.0%20parity-49%2F54%20vectors-10b981)](crates/oim-render/tests/parity.rs)
 [![license](https://img.shields.io/badge/license-Apache--2.0-blue)](LICENSE)
 
 **Stop shipping 10 localized PNGs per banner in native PC apps.**
@@ -101,9 +101,13 @@ oim_free(doc);
 
 ---
 
-## Supported OIM 2.0 Features (`37/48` Visual Parity)
+## Supported OIM 2.0 Features
 
-- Offline **ECDSA P-256 signature** & **image seal** verification (via `oim-media`)
+`cargo test` renders the 54 canonical vectors and compares them with the web player. 49 match; the
+five that do not (`text-decorations`, `svg-path-dash`, `svg-path-dash-zero`, `pattern-spread`,
+`svg-fill-gradient`) are listed in [`parity.rs`](crates/oim-render/tests/parity.rs) with how far off they are.
+
+- Offline **ECDSA P-256 signature** & **image seal** verification (via `oim-media`): an altered file is refused, and an unsigned one shows only its picture, none of its layers
 - **Base image** (`oim:base`), `document.resources` references, and embedded **PNG / JPEG / WebP** layers (`cover`, `contain`, `fill`, `flipX`/`flipY`, `letterbox`)
 - **Multilingual text** with embedded **WOFF 1.0 / TTF / OTF** fonts, per-language scalar font sizes, gradient fills, 3D extrusion, inline `{mark}` spans, highlights, and decorations
 - **All 22 canonical preset shapes** (`burst`, `star`, `cloud`, `arch`, `heart`, `pill`, `bubble`, etc.), rounded rects, ellipses, linear/radial gradients + named presets, strokes, blend modes, and SVG paths (`resvg`)

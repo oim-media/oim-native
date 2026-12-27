@@ -3,7 +3,7 @@
 
 #![allow(clippy::expect_used, clippy::unwrap_used)]
 
-use oim_render::{OimDocument, RenderError, RenderOptions};
+use oim_render::{OimDocument, RenderError, RenderOptions, SecurityStatus};
 use std::path::Path;
 
 fn fixture(name: &str) -> Vec<u8> {
@@ -82,4 +82,60 @@ fn renders_la_luz_with_base_layer_and_scaled_dimensions() {
 fn refuses_non_oim_or_tampered_bytes() {
     let err = OimDocument::from_bytes(b"not a png").err().expect("must fail");
     assert!(matches!(err, RenderError::Extract(_)));
+}
+
+#[test]
+fn refuses_every_tampered_vector() {
+    let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/vectors/tampered");
+    let mut seen = 0;
+    for entry in std::fs::read_dir(dir).expect("tampered vectors").flatten() {
+        seen += 1;
+        let bytes = std::fs::read(entry.path()).expect("read");
+        let err = OimDocument::from_bytes(&bytes).err();
+        assert!(matches!(err, Some(RenderError::Refused(_))), "{:?}", entry.path());
+    }
+    assert_eq!(seen, 5);
+}
+
+/// A red 40 x 30 picture that carries `document` as its OIM metadata.
+fn red_picture_with(document: &str) -> Vec<u8> {
+    let mut picture = tiny_skia::Pixmap::new(40, 30).expect("pixmap");
+    picture.fill(tiny_skia::Color::from_rgba8(255, 0, 0, 255));
+    let mut png = picture.encode_png().expect("png");
+    let mut body = b"tEXtOIM_Data\0".to_vec();
+    body.extend_from_slice(document.as_bytes());
+    let mut crc = flate2::Crc::new();
+    crc.update(&body);
+    let mut chunk = (body.len() as u32 - 4).to_be_bytes().to_vec();
+    chunk.extend_from_slice(&body);
+    chunk.extend_from_slice(&crc.sum().to_be_bytes());
+    let end = png.len() - 12;
+    png.splice(end..end, chunk);
+    png
+}
+
+const BLUE_OVER_ALL: &str = r##"{"oim":"2.0.0","canvas":{"width":80,"height":80},"layers":[
+    {"id":"a","type":"shape","box":{"x":0,"y":0,"width":80,"height":80},
+     "geometry":{"kind":"rect"},"fills":[{"kind":"color","value":"#0000ff"}]}]"##;
+
+#[test]
+fn an_unsigned_file_shows_its_picture_and_none_of_its_layers() {
+    let bytes = red_picture_with(&format!("{BLUE_OVER_ALL}}}"));
+    let doc = OimDocument::from_bytes(&bytes).expect("opens as a picture");
+    assert_eq!(doc.security_status(), SecurityStatus::Unsigned);
+    assert_eq!((doc.width(), doc.height()), (40, 30), "the size of the picture");
+    let image = doc.render(&RenderOptions::default()).expect("render");
+    assert!(image.rgba.chunks(4).all(|p| p == [255, 0, 0, 255]));
+
+    // The caller that asks for it still gets the layers.
+    let doc = OimDocument::from_bytes_with_policy(&bytes, false).expect("open");
+    let image = doc.render(&RenderOptions::default()).expect("render");
+    assert!(image.rgba.chunks(4).all(|p| p == [0, 0, 255, 255]));
+}
+
+#[test]
+fn refuses_a_file_signed_with_an_unknown_key() {
+    let signed = r#","signature":"AAAA","key_version":"nobody"}"#;
+    let err = OimDocument::from_bytes(&red_picture_with(&format!("{BLUE_OVER_ALL}{signed}"))).err();
+    assert!(matches!(err, Some(RenderError::Refused(SecurityStatus::UnknownKey))), "{err:?}");
 }

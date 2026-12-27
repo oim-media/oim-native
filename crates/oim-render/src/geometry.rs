@@ -630,7 +630,13 @@ pub fn paint_shape(
         let scale = (transform.sx.hypot(transform.ky)).max(0.01);
         for fx in effects {
             if fx.get("kind").and_then(Value::as_str) == Some("backdrop") {
-                let mut bg = pixmap.clone();
+                // Only what the shape covers, plus what the blur pulls in from around it.
+                let blur = fx.get("blur").and_then(Value::as_f64).unwrap_or(0.0) as f32;
+                let Some((left, top, mut bg)) =
+                    clone_around(pixmap, path, transform, (blur * scale * 3.0).ceil())
+                else {
+                    continue;
+                };
                 apply_image_filters(&mut bg, fx, scale);
                 let mut mask = Mask::new(pixmap.width(), pixmap.height());
                 if let Some(m) = mask.as_mut() {
@@ -645,8 +651,8 @@ pub fn paint_shape(
                     );
                 }
                 pixmap.draw_pixmap(
-                    0,
-                    0,
+                    left,
+                    top,
                     bg.as_ref(),
                     &PixmapPaint::default(),
                     Transform::identity(),
@@ -806,6 +812,24 @@ pub fn paint_shape(
             }
         }
     }
+}
+
+/// The pixels under `path` with `margin` more on each side, and where they start;
+/// `None` when the shape is outside the pixmap.
+fn clone_around(
+    pixmap: &Pixmap,
+    path: &Path,
+    transform: Transform,
+    margin: f32,
+) -> Option<(i32, i32, Pixmap)> {
+    let b = path.bounds().transform(transform)?;
+    let clamp = |v: f32, max: u32| v.clamp(0.0, max as f32) as i32;
+    let left = clamp((b.left() - margin).floor(), pixmap.width());
+    let top = clamp((b.top() - margin).floor(), pixmap.height());
+    let right = clamp((b.right() + margin).ceil(), pixmap.width());
+    let bottom = clamp((b.bottom() + margin).ceil(), pixmap.height());
+    let rect = tiny_skia::IntRect::from_ltrb(left, top, right, bottom)?;
+    Some((left, top, pixmap.clone_rect(rect)?))
 }
 
 fn parse_corners(corners: Option<&Value>, w: f32, h: f32) -> [f32; 4] {
