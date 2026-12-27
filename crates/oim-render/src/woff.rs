@@ -1,7 +1,7 @@
 // Copyright (c) 2026 Xue Studios LLC
 // SPDX-License-Identifier: Apache-2.0
 
-use crate::color_font::has_bounded_colors;
+use crate::color_font::{has_bounded_colors, hide_svg_glyphs};
 use base64::Engine as _;
 use flate2::read::ZlibDecoder;
 use serde_json::Value;
@@ -14,7 +14,13 @@ pub fn embedded_fonts(meta: &Value) -> Vec<(&str, Vec<u8>)> {
         .filter_map(|font| {
             let data = font.get("data")?.as_str()?.trim();
             let raw = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
-            let sfnt = decode_font_to_sfnt(&raw).filter(|sfnt| has_bounded_colors(sfnt))?;
+            let mut sfnt = decode_font_to_sfnt(&raw)?;
+            // A collection of fonts could bring one that the check below does not see.
+            let single = [&b"\x00\x01\x00\x00"[..], b"OTTO", b"true"].contains(&sfnt.get(..4)?);
+            if !single || !has_bounded_colors(&sfnt) {
+                return None;
+            }
+            hide_svg_glyphs(&mut sfnt);
             Some((font.get("family")?.as_str()?, sfnt))
         })
         .collect()
@@ -191,5 +197,36 @@ mod tests {
         load_embedded_fonts!(db, &document);
         assert_eq!(db.len(), 1);
         assert!(db.face(installed).is_none());
+    }
+
+    #[test]
+    fn a_font_of_the_document_brings_neither_a_collection_nor_svg_glyphs() {
+        let embedded = |sfnt: &[u8]| {
+            // As WOFF without compression, which says itself what kind of font it carries.
+            let tables = u16::from_be_bytes([sfnt[4], sfnt[5]]) as usize;
+            let mut woff = b"wOFF".to_vec();
+            woff.extend(&sfnt[..4]);
+            woff.extend([0, 0, 0, 0]);
+            woff.extend(&sfnt[4..6]);
+            woff.resize(44, 0);
+            for record in sfnt[12..12 + tables * 16].chunks(16) {
+                let at = u32::from_be_bytes(record[8..12].try_into().unwrap()) as usize;
+                woff.extend(&record[..4]);
+                woff.extend(((44 + tables * 20 + at) as u32).to_be_bytes());
+                woff.extend(&record[12..16]);
+                woff.extend(&record[12..16]);
+                woff.extend(&record[4..8]);
+            }
+            woff.extend(sfnt);
+            let data = base64::engine::general_purpose::STANDARD.encode(woff);
+            let meta = serde_json::json!({ "fonts": [{ "family": "Fraunces", "data": data }] });
+            embedded_fonts(&meta).pop().map(|(_, sfnt)| sfnt)
+        };
+        let mut font = include_bytes!("../tests/data/fraunces.ttf").to_vec();
+        font[12..16].copy_from_slice(b"SVG ");
+        let got = embedded(&font).unwrap();
+        assert_eq!(&got[12..16], b"SVG!");
+        font[..4].copy_from_slice(b"ttcf");
+        assert_eq!(embedded(&font), None);
     }
 }
