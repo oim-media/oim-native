@@ -1,7 +1,9 @@
 // Copyright (c) 2026 Xue Studios LLC
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::artistic::escape_xml;
 use crate::color::ColorContext;
+use crate::color_font::ColorGlyphs;
 use crate::effects::gaussian_blur;
 use crate::paint::build_paint;
 use crate::woff::load_embedded_fonts;
@@ -93,8 +95,28 @@ fn fill_letters(
 ) {
     let (w, h) = (pixmap.width() as i32, pixmap.height() as i32);
     let data = pixmap.data_mut();
+    let mut painted: Vec<(fontdb::ID, String)> = Vec::new();
     for run in buffer.layout_runs() {
+        let mut last = None;
         for glyph in run.glyphs {
+            if is_color_glyph(fonts, glyph) {
+                // Its characters are shaped again, so the glyphs they share are drawn once.
+                if last.replace(glyph.start) != Some(glyph.start) {
+                    let c = glyph.color_opt.unwrap_or(color);
+                    let text = format!(
+                        r##"<text x="{}" y="{}" font-size="{}" fill="#{:02x}{:02x}{:02x}" xml:space="preserve">{}</text>"##,
+                        glyph.x + glyph.x_offset * glyph.font_size + dx as f32,
+                        run.line_y + glyph.y - glyph.y_offset * glyph.font_size + dy as f32,
+                        glyph.font_size, c.r(), c.g(), c.b(),
+                        escape_xml(run.text.get(glyph.start..glyph.end).unwrap_or_default()),
+                    );
+                    match painted.iter_mut().find(|(font, _)| *font == glyph.font_id) {
+                        Some((_, texts)) => texts.push_str(&text),
+                        None => painted.push((glyph.font_id, text)),
+                    }
+                }
+                continue;
+            }
             let place = glyph.physical((0.0, run.line_y), 1.0);
             let base = glyph.color_opt.unwrap_or(color);
             cache.with_pixels(fonts, place.cache_key, base, |x, y, c| {
@@ -103,6 +125,47 @@ fn fill_letters(
                 blend_glyph_rect(data, w, h, place.x + x + dx, place.y + y + dy, 1, 1, c);
             });
         }
+    }
+    for (font, texts) in painted {
+        paint_color_glyphs(pixmap, fonts, font, &texts);
+    }
+}
+
+/// Whether the font paints that glyph with gradients, which the text engine does not know.
+fn is_color_glyph(fonts: &mut FontSystem, glyph: &cosmic_text::LayoutGlyph) -> bool {
+    let font = fonts.get_font(glyph.font_id);
+    font.is_some_and(|font| {
+        let table = font.as_swash().table(u32::from_be_bytes(*b"COLR"));
+        table.and_then(ColorGlyphs::new).is_some_and(|glyphs| glyphs.contains(glyph.glyph_id))
+    })
+}
+
+/// Paint `<text>` elements with one font. shortcut: sweep gradients and the axes of a variable
+/// colour font are not applied, `usvg` knows neither.
+fn paint_color_glyphs(pixmap: &mut Pixmap, fonts: &FontSystem, font: fontdb::ID, texts: &str) {
+    use resvg::usvg;
+    let Some(face) = fonts.db().face(font) else { return };
+    let source = match &face.source {
+        fontdb::Source::Binary(data) => usvg::fontdb::Source::Binary(Arc::clone(data)),
+        fontdb::Source::SharedFile(_, data) => usvg::fontdb::Source::Binary(Arc::clone(data)),
+        fontdb::Source::File(path) => usvg::fontdb::Source::File(path.clone()),
+    };
+    let mut options = usvg::Options::default();
+    let db = options.fontdb_mut();
+    db.load_font_source(source);
+    let Some((family, weight)) =
+        db.faces().nth(face.index as usize).and_then(|f| Some((f.families.first()?.0.clone(), f.weight.0)))
+    else {
+        return;
+    };
+    let svg = format!(
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{}" height="{}"><g font-family="'{}'" font-weight="{weight}">{texts}</g></svg>"#,
+        pixmap.width(),
+        pixmap.height(),
+        escape_xml(&family.replace(['\'', '\\'], "")),
+    );
+    if let Ok(tree) = usvg::Tree::from_str(&svg, &options) {
+        resvg::render(&tree, Transform::identity(), &mut pixmap.as_mut());
     }
 }
 
@@ -118,6 +181,9 @@ fn stroke_letters(
     for run in buffer.layout_runs() {
         for glyph in run.glyphs {
             let Some((width, color)) = pen(glyph) else { continue };
+            if is_color_glyph(fonts, glyph) {
+                continue;
+            }
             let place = glyph.physical((0.0, run.line_y), 1.0);
             let Some(outline) = cache.get_outline_commands(fonts, place.cache_key) else { continue };
             let mut path = PathBuilder::new();
@@ -1073,5 +1139,27 @@ mod tests {
         let both = json!({ "effects": [shadow("#00ff00"), shadow("#0000ff")] });
         let [_, green, blue] = channels("#ff0000", both);
         assert!(green > 0 && blue == 0, "{green} {blue}");
+    }
+
+    #[test]
+    fn a_colour_font_keeps_its_gradient() {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(include_bytes!("../tests/data/colour.ttf").to_vec());
+        // Its only letter is a square: blue above, red below, whatever the colour of the text.
+        let layer = json!({
+            "text": { "content": "AA", "font": { "family": "OIM Test Colour", "size": 60 } },
+            "fills": [{ "kind": "color", "value": "#00ff00" }],
+            "strokes": [{ "paint": { "kind": "color", "value": "#00ff00" }, "width": 4 }],
+        });
+        let (_, pixels) = paint(db, &layer);
+        let ink: Vec<(usize, &[u8])> =
+            pixels.chunks(4).enumerate().filter(|(_, p)| p[3] == 255).collect();
+        let (first, last) = (ink[0], ink[ink.len() - 1]);
+        assert!(first.1[2] > 200 && first.1[0] < 60, "{first:?}");
+        assert!(last.1[0] > 200 && last.1[2] < 60, "{last:?}");
+        assert!(ink.iter().all(|(_, p)| p[1] < 10));
+        // Two squares of 48, 60 apart.
+        let across = |x: usize| ink.iter().any(|(at, _)| at % 400 == x);
+        assert!(across(10) && !across(54) && across(70) && !across(114));
     }
 }

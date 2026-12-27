@@ -25,7 +25,7 @@ struct ExtrusionStep {
     opacity: f32,
 }
 
-fn escape_xml(s: &str) -> String {
+pub fn escape_xml(s: &str) -> String {
     let mut out = String::with_capacity(s.len());
     for ch in s.chars() {
         match ch {
@@ -149,18 +149,18 @@ fn artistic_text_lines(text: &str, font_size: f32, line_height: f32) -> Vec<(Str
         .collect()
 }
 
-fn base_system_svg_fontdb() -> &'static resvg::usvg::fontdb::Database {
-    static BASE: OnceLock<resvg::usvg::fontdb::Database> = OnceLock::new();
+pub fn base_system_svg_fontdb() -> &'static Arc<resvg::usvg::fontdb::Database> {
+    static BASE: OnceLock<Arc<resvg::usvg::fontdb::Database>> = OnceLock::new();
     BASE.get_or_init(|| {
         let mut db = resvg::usvg::fontdb::Database::new();
         db.load_system_fonts();
-        db
+        Arc::new(db)
     })
 }
 
 /// Build a `usvg::fontdb::Database` containing cached system fonts plus all embedded document fonts.
 pub fn build_svg_fontdb(meta: &Value) -> Arc<resvg::usvg::fontdb::Database> {
-    let mut db = base_system_svg_fontdb().clone();
+    let mut db = resvg::usvg::fontdb::Database::clone(base_system_svg_fontdb());
     load_embedded_fonts!(db, meta);
     Arc::new(db)
 }

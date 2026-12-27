@@ -1,6 +1,7 @@
 // Copyright (c) 2026 Xue Studios LLC
 // SPDX-License-Identifier: Apache-2.0
 
+use crate::color_font::has_bounded_colors;
 use base64::Engine as _;
 use flate2::read::ZlibDecoder;
 use serde_json::Value;
@@ -13,7 +14,8 @@ pub fn embedded_fonts(meta: &Value) -> Vec<(&str, Vec<u8>)> {
         .filter_map(|font| {
             let data = font.get("data")?.as_str()?.trim();
             let raw = base64::engine::general_purpose::STANDARD.decode(data).ok()?;
-            Some((font.get("family")?.as_str()?, decode_font_to_sfnt(&raw)?))
+            let sfnt = decode_font_to_sfnt(&raw).filter(|sfnt| has_bounded_colors(sfnt))?;
+            Some((font.get("family")?.as_str()?, sfnt))
         })
         .collect()
 }
