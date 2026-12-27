@@ -10,6 +10,7 @@
 mod animate;
 mod artistic;
 mod color;
+mod color_font;
 mod effects;
 mod fill;
 mod generative;

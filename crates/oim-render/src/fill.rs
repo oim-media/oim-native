@@ -3,6 +3,7 @@
 
 //! Pattern tiles (`patterns.ts` of `@oim-media/core`) and the painting of every fill of a layer.
 
+use crate::artistic::{base_system_svg_fontdb, escape_xml};
 use crate::color::{ColorContext, is_markup_color};
 use crate::generative::generative_svg;
 use crate::geometry::paths_svg;
@@ -23,6 +24,7 @@ const DEFAULT_DISPERSION: f64 = 0.5;
 /// Figures of a drawing. Core holds the spread layout to it; here it is the limit of all.
 const MAX_FIGURES: f64 = 600.0;
 const MAX_FIGURE_MARKUP: usize = 8000;
+const MAX_LETTERS: usize = 64;
 /// The schema's own limit.
 const MAX_KINDS: usize = 16;
 /// What a figure that travels in the file may be made of: nothing that loads or multiplies.
@@ -119,7 +121,6 @@ fn custom_figure(item: &str) -> Option<String> {
 }
 
 /// One figure's markup.
-// shortcut: a figure written with letters or an emoji is not drawn, resvg gets no fonts here.
 fn figure_markup(item: &str) -> Option<String> {
     if let Some(preset) = pattern_preset_svg(item) {
         return Some(preset.to_string());
@@ -127,8 +128,23 @@ fn figure_markup(item: &str) -> Option<String> {
     if item.contains('<') {
         return custom_figure(item);
     }
-    (item.starts_with(['M', 'm']) && !item.contains(['"', '&', '>']))
-        .then(|| format!(r#"<path d="{item}"/>"#))
+    let safe = escape_xml(item);
+    if item.starts_with(['M', 'm']) {
+        return Some(format!(r#"<path d="{safe}"/>"#));
+    }
+    // A long text drawn hundreds of times would take too long.
+    if item.chars().count() > MAX_LETTERS {
+        return None;
+    }
+    // Letters or an emoji, with the font of the system. The web counts UTF-16 units.
+    let size = match item.encode_utf16().count() {
+        0..=2 => 16,
+        3..=4 => 11,
+        _ => 8,
+    };
+    Some(format!(
+        r#"<text x="12" y="12" font-size="{size}" font-family="system-ui, 'Segoe UI', sans-serif" text-anchor="middle" dominant-baseline="central">{safe}</text>"#
+    ))
 }
 
 struct Layout<'a> {
@@ -410,6 +426,9 @@ fn draw(svg: String, width: u32, height: u32, tf: Transform) -> Option<Arc<Pixma
     // A picture the markup names is not loaded: it could be any file of the computer.
     options.image_href_resolver.resolve_string = Box::new(|_, _| None);
     options.image_href_resolver.resolve_data = Box::new(|_, _, _| None);
+    if key.0.contains("<text ") {
+        options.fontdb = Arc::clone(base_system_svg_fontdb());
+    }
     let tree = usvg::Tree::from_str(&key.0, &options).ok()?;
     let mut drawn = Pixmap::new(width, height)?;
     resvg::render(&tree, tf, &mut drawn.as_mut());
@@ -602,5 +621,21 @@ mod tests {
         for huge in [json!({ "bg": long, "colors": [long] }), json!({ "preset": figure })] {
             assert!(pattern_svg(&huge, &colors).0.len() < 100_000);
         }
+    }
+
+    #[test]
+    fn a_figure_of_letters_is_a_text_of_the_size_the_web_gives_it() {
+        let size = |item: &str| {
+            let got = figure_markup(item)?;
+            attribute(&got, "font-size").map(str::to_string)
+        };
+        assert_eq!(size("\u{25cf}").as_deref(), Some("16"));
+        assert_eq!(size("\u{1f384}").as_deref(), Some("16"));
+        assert_eq!(size("\u{2744}\u{fe0f}!").as_deref(), Some("11"));
+        // A flag: two characters, four units.
+        assert_eq!(size("\u{1f1ea}\u{1f1f8}").as_deref(), Some("11"));
+        assert_eq!(size("hello").as_deref(), Some("8"));
+        assert!(figure_markup("&\"").unwrap().ends_with(">&amp;&quot;</text>"));
+        assert_eq!(figure_markup(&"a".repeat(MAX_LETTERS + 1)), None);
     }
 }
