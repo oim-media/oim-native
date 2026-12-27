@@ -3,15 +3,15 @@
 
 use crate::color::ColorContext;
 use crate::effects::apply_image_filters;
-use crate::generative::{paint_generative_fill, paint_pattern_fill};
+use crate::fill::{paint_fill, painting_order};
 use crate::paint::{
-    build_paint, paint_image_fill, parse_blend_mode, resolve_resource,
+    build_paint, paint_image_fill, parse_blend_mode,
 };
 use serde_json::Value;
 use std::f32::consts::PI;
 use std::fmt::Write as _;
 use tiny_skia::{
-    FillRule, LineCap, LineJoin, Mask, Path, PathBuilder, Pixmap, PixmapPaint,
+    BlendMode, FillRule, LineCap, LineJoin, Mask, Path, PathBuilder, Pixmap, PixmapPaint,
     Rect, Stroke, StrokeDash, Transform,
 };
 
@@ -177,21 +177,10 @@ fn build_preset_polygon(name: &str, w: f32, h: f32) -> Option<Path> {
     pb.finish()
 }
 
-/// Render a `shape` layer with `geometry.kind == "paths"` via `resvg`.
-#[allow(clippy::too_many_arguments)]
-pub fn render_svg_paths(
-    pixmap: &mut Pixmap,
-    geom: &Value,
-    layer_fills: Option<&[Value]>,
-    colors: &ColorContext,
-    w: f32,
-    h: f32,
-    transform: Transform,
-    layer_opacity: f32,
-) {
-    let Some(paths) = geom.get("paths").and_then(Value::as_array) else {
-        return;
-    };
+/// The SVG of a `paths` geometry. `ink` is the layer's colour as a fill and as a
+/// stroke: what `currentColor` stands for, and the fill of a path that says neither.
+pub fn paths_svg(geom: &Value, ink: (&str, &str), w: f32, h: f32, opacity: f32) -> Option<String> {
+    let paths = geom.get("paths").and_then(Value::as_array)?;
     let vb = geom
         .get("viewBox")
         .and_then(Value::as_array)
@@ -209,39 +198,36 @@ pub fn render_svg_paths(
         })
         .unwrap_or([0.0, 0.0, w.max(1.0), h.max(1.0)]);
 
-    let fallback_fill = layer_fills
-        .and_then(|fs| fs.first())
-        .and_then(|f| {
-            if f.get("kind").and_then(Value::as_str) == Some("color") {
-                f.get("value").and_then(|v| colors.resolve_str(v))
-            } else {
-                None
-            }
-        })
-        .unwrap_or("none");
-
     let mut svg = String::with_capacity(512);
     let _ = write!(
         svg,
-        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="{} {} {} {}" opacity="{layer_opacity}">"#,
+        r#"<svg xmlns="http://www.w3.org/2000/svg" width="{w}" height="{h}" viewBox="{} {} {} {}" opacity="{opacity}">"#,
         vb[0], vb[1], vb[2], vb[3]
     );
 
+    let mut gradients = 0;
     for p in paths {
         let Some(d) = p.get("d").and_then(Value::as_str) else {
             continue;
         };
-        let has_stroke = p.get("stroke").and_then(Value::as_str).is_some();
-        let fill = p
-            .get("fill")
-            .and_then(Value::as_str)
-            .unwrap_or(if has_stroke { "none" } else { fallback_fill });
-        let _ = write!(svg, r#"<path d="{}" fill="{}""#, escape_attr(d), escape_attr(fill));
+        gradients += 2;
+        let mut paint = |key: &str, id: usize, current: &str| {
+            if let Some(gradient) = p.get(format!("{key}Gradient")) {
+                svg += &path_gradient(gradient, id);
+                return Some(format!("url(#g{id})"));
+            }
+            let own = p.get(key).and_then(Value::as_str)?;
+            Some(escape_attr(if own.eq_ignore_ascii_case("currentColor") { current } else { own }))
+        };
+        let fill = paint("fill", gradients, ink.0);
+        let stroke = paint("stroke", gradients + 1, ink.1);
+        let fill = fill.unwrap_or(if stroke.is_some() { "none".into() } else { escape_attr(ink.0) });
+        let _ = write!(svg, r#"<path d="{}" fill="{fill}""#, escape_attr(d));
         if let Some(rule) = p.get("fillRule").and_then(Value::as_str) {
             let _ = write!(svg, r#" fill-rule="{}""#, escape_attr(rule));
         }
-        if let Some(stroke) = p.get("stroke").and_then(Value::as_str) {
-            let _ = write!(svg, r#" stroke="{}""#, escape_attr(stroke));
+        if let Some(stroke) = stroke {
+            let _ = write!(svg, r#" stroke="{stroke}""#);
         }
         if let Some(sw) = p.get("strokeWidth").and_then(Value::as_f64) {
             let _ = write!(svg, r#" stroke-width="{sw}""#);
@@ -270,6 +256,67 @@ pub fn render_svg_paths(
         svg.push_str("/>");
     }
     svg.push_str("</svg>");
+    Some(svg)
+}
+
+/// A path's own gradient, as an SVG definition.
+fn path_gradient(gradient: &Value, id: usize) -> String {
+    let radial = gradient.get("type").and_then(Value::as_str) == Some("radial");
+    let (tag, axis): (&str, &[&str]) = if radial {
+        ("radialGradient", &["cx", "cy", "r", "fx", "fy"])
+    } else {
+        ("linearGradient", &["x1", "y1", "x2", "y2"])
+    };
+    let mut out = format!(r#"<{tag} id="g{id}""#);
+    if gradient.get("units").and_then(Value::as_str) == Some("userSpaceOnUse") {
+        out += r#" gradientUnits="userSpaceOnUse""#;
+    }
+    for key in axis {
+        if let Some(v) = gradient.get(*key).and_then(Value::as_f64) {
+            let _ = write!(out, r#" {key}="{v}""#);
+        }
+    }
+    out.push('>');
+    for stop in gradient.get("stops").and_then(Value::as_array).into_iter().flatten() {
+        let number = |key| stop.get(key).and_then(Value::as_f64);
+        let color = stop.get("color").and_then(Value::as_str).unwrap_or("#000");
+        let _ = write!(
+            out,
+            r#"<stop offset="{}" stop-color="{}" stop-opacity="{}"/>"#,
+            number("offset").unwrap_or(0.0),
+            escape_attr(color),
+            number("opacity").unwrap_or(1.0)
+        );
+    }
+    let _ = write!(out, "</{tag}>");
+    out
+}
+
+/// Render a `shape` layer with `geometry.kind == "paths"` via `resvg`.
+#[allow(clippy::too_many_arguments)]
+pub fn render_svg_paths(
+    pixmap: &mut Pixmap,
+    geom: &Value,
+    layer: &Value,
+    colors: &ColorContext,
+    w: f32,
+    h: f32,
+    transform: Transform,
+    layer_opacity: f32,
+) {
+    fn flat<'a>(paint: Option<&'a Value>, colors: &'a ColorContext) -> Option<&'a str> {
+        let paint = paint.filter(|p| p.get("kind").and_then(Value::as_str) == Some("color"))?;
+        colors.resolve_str(paint.get("value")?)
+    }
+    let first = |key: &str| layer.get(key).and_then(Value::as_array).and_then(|list| list.first());
+    let (fill, stroke) = (
+        flat(first("fills"), colors),
+        flat(first("strokes").and_then(|s| s.get("paint")), colors),
+    );
+    let ink = (fill.or(stroke).unwrap_or("none"), stroke.or(fill).unwrap_or("none"));
+    let Some(svg) = paths_svg(geom, ink, w, h, layer_opacity) else {
+        return;
+    };
 
     let opt = resvg::usvg::Options::default();
     if let Ok(tree) = resvg::usvg::Tree::from_str(&svg, &opt) {
@@ -395,12 +442,12 @@ pub fn paint_shape_masked(
         && let Some(rect) = Rect::from_xywh(0.0, 0.0, w, h)
     {
         let rect_path = PathBuilder::from_rect(rect);
-        for raw_fill in fills.iter().rev() {
-            let fill = resolve_resource(raw_fill, resources);
+        for fill in painting_order(fills, resources) {
             if fill.get("kind").and_then(Value::as_str) == Some("image") {
                 paint_image_fill(&mut tmp, fill, w, h, transform, layer_opacity);
-            } else if let Some(paint) = build_paint(fill, colors, w, h, layer_opacity) {
-                tmp.fill_path(&rect_path, &paint, FillRule::Winding, transform, None);
+            } else {
+                let normal = BlendMode::SourceOver;
+                paint_fill(&mut tmp, &rect_path, fill, colors, (w, h), transform, layer_opacity, normal, None);
             }
         }
         let pp = PixmapPaint {
@@ -554,11 +601,9 @@ pub fn apply_mask_layer(
         && let Some(canvas_rect) = Rect::from_xywh(0.0, 0.0, canvas_w, canvas_h)
     {
         let canvas_path = PathBuilder::from_rect(canvas_rect);
-        for raw_fill in fills.iter().rev() {
-            let fill = resolve_resource(raw_fill, resources);
-            if let Some(paint) = build_paint(fill, colors, canvas_w, canvas_h, layer_opacity) {
-                pixmap.fill_path(&canvas_path, &paint, FillRule::Winding, root_tf, Some(&hole_mask));
-            }
+        for fill in painting_order(fills, resources) {
+            let (size, normal) = ((canvas_w, canvas_h), BlendMode::SourceOver);
+            paint_fill(pixmap, &canvas_path, fill, colors, size, root_tf, layer_opacity, normal, Some(&hole_mask));
         }
     }
 
@@ -650,10 +695,8 @@ pub fn paint_shape(
     layer_opacity: f32,
 ) {
     let blend = parse_blend_mode(layer.get("blend").and_then(Value::as_str));
-    // Fills (CSS stack order: last fill at bottom, fills[0] on top)
     if let Some(fills) = layer.get("fills").and_then(Value::as_array) {
-        for raw_fill in fills.iter().rev() {
-            let fill = resolve_resource(raw_fill, resources);
+        for fill in painting_order(fills, resources) {
             if fill.get("kind").and_then(Value::as_str) == Some("image") {
                 if let Some(mut tmp) = Pixmap::new(pixmap.width(), pixmap.height()) {
                     paint_image_fill(&mut tmp, fill, w, h, transform, layer_opacity);
@@ -674,19 +717,8 @@ pub fn paint_shape(
                         mask.as_ref(),
                     );
                 }
-            } else if fill.get("kind").and_then(Value::as_str) == Some("pattern") {
-                if let Some(pat) = fill.get("pattern") {
-                    let op = fill.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
-                    paint_pattern_fill(pixmap, path, pat, colors, transform, op * layer_opacity, blend);
-                }
-            } else if fill.get("kind").and_then(Value::as_str) == Some("generative") {
-                if let Some(gen_cfg) = fill.get("generative") {
-                    let op = fill.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
-                    paint_generative_fill(pixmap, path, gen_cfg, colors, w, h, transform, op * layer_opacity, blend);
-                }
-            } else if let Some(mut paint) = build_paint(fill, colors, w, h, layer_opacity) {
-                paint.blend_mode = blend;
-                pixmap.fill_path(path, &paint, FillRule::Winding, transform, None);
+            } else {
+                paint_fill(pixmap, path, fill, colors, (w, h), transform, layer_opacity, blend, None);
             }
         }
     }

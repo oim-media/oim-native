@@ -103,14 +103,14 @@ oim_free(doc);
 
 ## Supported OIM 2.0 Features
 
-`cargo test` renders the 54 canonical vectors and compares them with the web player. 49 match; the
-five that do not (`text-decorations`, `svg-path-dash`, `svg-path-dash-zero`, `pattern-spread`,
-`svg-fill-gradient`) are listed in [`parity.rs`](crates/oim-render/tests/parity.rs) with how far off they are.
+`cargo test` renders the 54 canonical vectors and compares them with the web player. 51 match; the
+three that do not (`text-decorations`, `svg-path-dash`, `svg-path-dash-zero`) are listed in [`parity.rs`](crates/oim-render/tests/parity.rs) with how far off they are.
 
 - Offline **ECDSA P-256 signature** & **image seal** verification (via `oim-media`): an altered file is refused, and an unsigned one shows only its picture, none of its layers
 - **Base image** (`oim:base`), `document.resources` references, and embedded **PNG / JPEG / WebP** layers (`cover`, `contain`, `fill`, `flipX`/`flipY`, `letterbox`)
 - **Multilingual text** with embedded **WOFF 1.0 / TTF / OTF** fonts, per-language scalar font sizes, gradient fills, 3D extrusion, inline `{mark}` spans, highlights, and decorations
 - **All 22 canonical preset shapes** (`burst`, `star`, `cloud`, `arch`, `heart`, `pill`, `bubble`, etc.), rounded rects, ellipses, linear/radial gradients + named presets, strokes, blend modes, and SVG paths (`resvg`)
+- **The 27 generated backgrounds** and the **patterns** of the specification, stored tiles included. Figures of a pattern written with letters or an emoji are not drawn, and patterns do not move yet
 - **Masks** (`window` and `cutout`), **palettes / modes** (`light`, `dark`, variable bindings)
 - **Gaussian blur** (layers and drop shadows) and the **15 named image filters** of the specification, with `brightness`, `contrast`, `saturate`, `hueRotate` and `blur`, on pictures and on what is behind a layer (which also takes `duotone`)
 - **Keyframe animations & hit-testing** (`RenderOptions.time_ms` / `oim_render_rgba_at` with cubic-bezier easing, `oim_has_animations`, and `oim_hit_test`)
