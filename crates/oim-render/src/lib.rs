@@ -29,7 +29,7 @@ use crate::effects::{
 };
 use crate::fill::{moves, paint_fill, painting_order};
 use crate::geometry::{
-    apply_mask_layer, build_shape_path, paint_backdrop, paint_shape, paint_shape_masked,
+    apply_mask_layer, build_layer_path, paint_backdrop, paint_shape, paint_shape_masked,
     render_svg_paths, round_corners,
 };
 use crate::paint::{
@@ -448,9 +448,7 @@ impl OimDocument {
             return;
         }
 
-        let anim = time_ms
-            .map(|t| evaluate_layer_animation(layer, t))
-            .unwrap_or_default();
+        let anim = evaluate_layer_animation(layer, time_ms);
 
         let base_opacity = layer
             .get("opacity")
@@ -719,19 +717,8 @@ impl OimDocument {
                                 render_svg_paths(pixmap, geom, layer, colors, w, h, tf, opacity);
                             }
                         }
-                        Some("preset") => {
-                            if let Some(path) = build_shape_path(geom, layer.get("corners"), w, h) {
-                                paint_shape(
-                                    pixmap, &path, layer, colors, resources, w, h, tf, opacity, time_ms,
-                                );
-                            } else {
-                                paint_shape_masked(
-                                    pixmap, geom, layer, colors, resources, w, h, tf, opacity, time_ms,
-                                );
-                            }
-                        }
                         _ => {
-                            if let Some(path) = build_shape_path(geom, layer.get("corners"), w, h) {
+                            if let Some(path) = build_layer_path(geom, layer, w, h) {
                                 paint_shape(
                                     pixmap, &path, layer, colors, resources, w, h, tf, opacity, time_ms,
                                 );
