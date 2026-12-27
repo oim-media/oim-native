@@ -252,6 +252,21 @@ pub fn resolve_resource<'a>(val: &'a Value, resources: Option<&'a Value>) -> &'a
     val
 }
 
+/// The stops of a gradient, spread evenly where the file gives no place.
+pub fn gradient_stops(gradient: &Value, colors: &ColorContext, alpha: f32) -> Option<Vec<GradientStop>> {
+    let list = gradient.get("stops").and_then(Value::as_array)?;
+    if list.len() < 2 {
+        return None;
+    }
+    let last = (list.len() - 1) as f32;
+    let stop = |(i, stop): (usize, &Value)| {
+        let color = colors.resolve_color(stop.get("color")?, alpha)?;
+        let at = stop.get("at").and_then(Value::as_f64).map_or(i as f32 / last, |v| v as f32);
+        Some(GradientStop::new(at.clamp(0.0, 1.0), color))
+    };
+    list.iter().enumerate().map(stop).collect()
+}
+
 /// Build a `tiny_skia::Paint` from an OIM 2.0 paint object (`color` or `gradient`).
 pub fn build_paint<'a>(
     fill: &Value,
@@ -286,22 +301,7 @@ pub fn build_paint<'a>(
                 .get("type")
                 .and_then(Value::as_str)
                 .unwrap_or("linear");
-            let stops_val = grad.get("stops").and_then(Value::as_array)?;
-            if stops_val.len() < 2 {
-                return None;
-            }
-            let last_idx = (stops_val.len() - 1) as f32;
-            let mut stops = Vec::with_capacity(stops_val.len());
-            for (i, st) in stops_val.iter().enumerate() {
-                let c = colors.resolve_color(st.get("color")?, alpha)?;
-                let pos = st
-                    .get("at")
-                    .and_then(Value::as_f64)
-                    .map(|v| v as f32)
-                    .unwrap_or(i as f32 / last_idx)
-                    .clamp(0.0, 1.0);
-                stops.push(GradientStop::new(pos, c));
-            }
+            let stops = gradient_stops(grad, colors, alpha)?;
             let shader = match gtype {
                 "radial" => {
                     let cx = w * 0.5;

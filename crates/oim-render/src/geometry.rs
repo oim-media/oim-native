@@ -423,6 +423,7 @@ pub fn paint_shape_masked(
     h: f32,
     transform: Transform,
     layer_opacity: f32,
+    time_ms: Option<f64>,
 ) {
     let blend = parse_blend_mode(layer.get("blend").and_then(Value::as_str));
     let Some(mask) = build_geometry_mask(
@@ -447,7 +448,7 @@ pub fn paint_shape_masked(
                 paint_image_fill(&mut tmp, fill, w, h, transform, layer_opacity);
             } else {
                 let normal = BlendMode::SourceOver;
-                paint_fill(&mut tmp, &rect_path, fill, colors, (w, h), transform, layer_opacity, normal, None);
+                paint_fill(&mut tmp, &rect_path, fill, colors, (w, h), transform, layer_opacity, normal, None, time_ms);
             }
         }
         let pp = PixmapPaint {
@@ -531,6 +532,7 @@ pub fn apply_mask_layer(
     root_tf: Transform,
     layer_tf: Transform,
     layer_opacity: f32,
+    time_ms: Option<f64>,
 ) {
     let Some(geom) = layer.get("geometry") else {
         return;
@@ -603,7 +605,7 @@ pub fn apply_mask_layer(
         let canvas_path = PathBuilder::from_rect(canvas_rect);
         for fill in painting_order(fills, resources) {
             let (size, normal) = ((canvas_w, canvas_h), BlendMode::SourceOver);
-            paint_fill(pixmap, &canvas_path, fill, colors, size, root_tf, layer_opacity, normal, Some(&hole_mask));
+            paint_fill(pixmap, &canvas_path, fill, colors, size, root_tf, layer_opacity, normal, Some(&hole_mask), time_ms);
         }
     }
 
@@ -693,6 +695,7 @@ pub fn paint_shape(
     h: f32,
     transform: Transform,
     layer_opacity: f32,
+    time_ms: Option<f64>,
 ) {
     let blend = parse_blend_mode(layer.get("blend").and_then(Value::as_str));
     if let Some(fills) = layer.get("fills").and_then(Value::as_array) {
@@ -718,7 +721,7 @@ pub fn paint_shape(
                     );
                 }
             } else {
-                paint_fill(pixmap, path, fill, colors, (w, h), transform, layer_opacity, blend, None);
+                paint_fill(pixmap, path, fill, colors, (w, h), transform, layer_opacity, blend, None, time_ms);
             }
         }
     }

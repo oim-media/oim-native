@@ -3,6 +3,7 @@
 
 //! Pure-Rust OIM 2.0 keyframe animation evaluator (`time_ms`) and pointer hit-testing.
 
+use crate::fill::moves;
 use serde_json::Value;
 
 /// Evaluated transform & opacity deltas for a layer at a given `time_ms`.
@@ -218,19 +219,20 @@ pub fn hit_test_layers(
     None
 }
 
-/// Returns `true` if any layer in the document has an animation track or is an animated icon.
-pub fn has_animations(layers: &[Value]) -> bool {
+/// Returns `true` if any layer has an animation track, a pattern that moves or is an animated icon.
+pub fn has_animations(layers: &[Value], resources: Option<&Value>) -> bool {
     layers.iter().any(|l| {
         if l.get("animations")
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty())
             || l.get("lottie").is_some()
+            || l.get("fills").and_then(Value::as_array).is_some_and(|f| moves(f, resources))
         {
             return true;
         }
         l.get("children")
             .and_then(Value::as_array)
-            .is_some_and(|c| has_animations(c))
+            .is_some_and(|c| has_animations(c, resources))
     })
 }
 
@@ -259,8 +261,8 @@ mod tests {
 
     #[test]
     fn an_animated_icon_keeps_the_document_moving() {
-        assert!(has_animations(&[json!({ "children": [{ "lottie": { "src": "{}" } }] })]));
-        assert!(!has_animations(&[json!({ "children": [{ "id": "still" }] })]));
+        assert!(has_animations(&[json!({ "children": [{ "lottie": { "src": "{}" } }] })], None));
+        assert!(!has_animations(&[json!({ "children": [{ "id": "still" }] })], None));
     }
 
     #[test]

@@ -7,14 +7,14 @@ use crate::artistic::{base_system_svg_fontdb, escape_xml};
 use crate::color::{ColorContext, is_markup_color};
 use crate::generative::generative_svg;
 use crate::geometry::paths_svg;
-use crate::paint::build_paint;
+use crate::paint::{build_paint, gradient_stops};
 use resvg::usvg;
 use serde_json::Value;
 use std::fmt::Write as _;
 use std::sync::{Arc, Mutex};
 use tiny_skia::{
-    BlendMode, FillRule, FilterQuality, Mask, Paint, Path, Pattern, Pixmap, PixmapPaint, SpreadMode,
-    Transform,
+    BlendMode, FillRule, FilterQuality, GradientStop, LinearGradient, Mask, Paint, Path, Pattern, Pixmap,
+    PixmapPaint, Point, Rect, SpreadMode, Transform,
 };
 
 /// The side of a tile, in canvas units, before the pattern's scale.
@@ -441,6 +441,93 @@ fn draw(svg: String, width: u32, height: u32, tf: Transform) -> Option<Arc<Pixma
     Some(drawn)
 }
 
+/// The direction and the seconds per lap of a pattern that moves.
+fn pattern_motion(fill: &Value) -> Option<(&str, f64)> {
+    let motion = fill.get("pattern")?.get("motion")?;
+    let period = motion.get("period")?.as_f64().filter(|p| p.is_finite() && *p > 0.0)?;
+    let direction = motion.get("direction").map_or(Some("right"), Value::as_str)?;
+    ["right", "left", "up", "down", "zoom-in", "zoom-out", "pulse"]
+        .contains(&direction)
+        .then_some((direction, period))
+}
+
+/// Whether any of the fills is a pattern that moves.
+pub fn moves(fills: &[Value], resources: Option<&Value>) -> bool {
+    fills.iter().any(|f| pattern_motion(crate::paint::resolve_resource(f, resources)).is_some())
+}
+
+/// Where a pattern is at `time_ms`: how far it has gone, in tiles, its zoom and its opacity.
+fn pattern_at(fill: &Value, time_ms: Option<f64>) -> ((f64, f64), f64, f64) {
+    let still = ((0.0, 0.0), 1.0, 1.0);
+    let (Some((direction, period)), Some(time)) = (pattern_motion(fill), time_ms) else { return still };
+    let laps = time / 1000.0 / period;
+    if !laps.is_finite() {
+        return still;
+    }
+    // From 0 to 1 and back in a lap.
+    let swing = 1.0 - (laps.rem_euclid(1.0) * 2.0 - 1.0).abs();
+    match direction {
+        "right" => ((laps, 0.0), 1.0, 1.0),
+        "left" => ((-laps, 0.0), 1.0, 1.0),
+        "up" => ((0.0, -laps), 1.0, 1.0),
+        "down" => ((0.0, laps), 1.0, 1.0),
+        "zoom-in" => ((0.0, 0.0), 1.0 + 0.15 * swing, 1.0),
+        "zoom-out" => ((0.0, 0.0), 1.15 - 0.15 * swing, 1.0),
+        _ => ((0.0, 0.0), 1.0, 1.0 - 0.35 * swing),
+    }
+}
+
+/// Paint a conic gradient: tiny-skia has none, so each pixel looks its colour up by its angle.
+/// shortcut: a hard stop has no soft edge, and strokes and texts take a linear gradient instead.
+#[allow(clippy::too_many_arguments)]
+fn paint_conic(
+    pixmap: &mut Pixmap,
+    path: &Path,
+    gradient: &Value,
+    stops: Vec<GradientStop>,
+    (w, h): (f32, f32),
+    transform: Transform,
+    blend: BlendMode,
+    mask: Option<&Mask>,
+) -> Option<()> {
+    const STEPS: u32 = 4096;
+    let ends = (Point::from_xy(0.0, 0.0), Point::from_xy(STEPS as f32, 0.0));
+    let shader = LinearGradient::new(ends.0, ends.1, stops, SpreadMode::Pad, Transform::identity())?;
+    let mut turn = Pixmap::new(STEPS, 1)?;
+    let row = Rect::from_xywh(0.0, 0.0, STEPS as f32, 1.0)?;
+    turn.fill_rect(row, &Paint { shader, ..Paint::default() }, Transform::identity(), None);
+
+    let seen = path.bounds().transform(transform)?;
+    let left = seen.left().floor().max(0.0);
+    let top = seen.top().floor().max(0.0);
+    let right = seen.right().ceil().min(pixmap.width() as f32);
+    let bottom = seen.bottom().ceil().min(pixmap.height() as f32);
+    if right <= left || bottom <= top {
+        return None;
+    }
+    let mut drawn = Pixmap::new((right - left) as u32, (bottom - top) as u32)?;
+    let back = transform.invert()?;
+    let from = gradient.get("angle").and_then(Value::as_f64).unwrap_or(0.0) as f32 / 360.0;
+    let width = drawn.width() as usize;
+    for (i, px) in drawn.pixels_mut().iter_mut().enumerate() {
+        let mut at = Point::from_xy(left + (i % width) as f32 + 0.5, top + (i / width) as f32 + 0.5);
+        back.map_point(&mut at);
+        // CSS: from the top, clockwise.
+        let part = (at.x - w * 0.5).atan2(h * 0.5 - at.y) / std::f32::consts::TAU;
+        let step = ((part - from).rem_euclid(1.0) * STEPS as f32) as usize;
+        *px = turn.pixels()[step.min(STEPS as usize - 1)];
+    }
+    let to_box = back.pre_translate(left, top);
+    let paint = Paint {
+        shader: Pattern::new(drawn.as_ref(), SpreadMode::Pad, FilterQuality::Nearest, 1.0, to_box),
+        blend_mode: blend,
+        anti_alias: true,
+        ..Paint::default()
+    };
+    pixmap.fill_path(path, &paint, FillRule::Winding, transform, mask);
+    Some(())
+}
+
 /// Paint one fill of a layer or of the canvas, except a picture, inside `path` (and `mask`).
 #[allow(clippy::too_many_arguments)]
 pub fn paint_fill(
@@ -453,6 +540,7 @@ pub fn paint_fill(
     opacity: f32,
     blend: BlendMode,
     mask: Option<&Mask>,
+    time_ms: Option<f64>,
 ) {
     let alpha = fill.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32 * opacity;
     let alpha = alpha.clamp(0.0, 1.0);
@@ -466,14 +554,18 @@ pub fn paint_fill(
             let k = pixels / drawn_side as f32;
             let at = Transform::from_scale(k, k);
             let Some(tile) = draw(svg, pixels as u32, pixels as u32, at) else { return };
-            let k = side as f32 / pixels;
+            let ((right, down), zoom, fade) = pattern_at(fill, time_ms);
+            // A lap goes one tile of 160 units, also when the drawing spreads over several.
+            let step = TILE * pat.get("scale").and_then(Value::as_f64).filter(|s| *s > 0.0).unwrap_or(1.0);
+            let gone = |tiles: f64| (tiles * step).rem_euclid(side) as f32;
+            let k = (side * zoom) as f32 / pixels;
             let paint = Paint {
                 shader: Pattern::new(
                     tile.as_ref().as_ref(),
                     SpreadMode::Repeat,
                     FilterQuality::Bilinear,
-                    alpha,
-                    Transform::from_scale(k, k),
+                    alpha * fade as f32,
+                    Transform::from_translate(gone(right), gone(down)).pre_scale(k, k),
                 ),
                 blend_mode: blend,
                 anti_alias: true,
@@ -495,7 +587,12 @@ pub fn paint_fill(
             pixmap.draw_pixmap(0, 0, drawn.as_ref().as_ref(), &paint, Transform::identity(), mask);
         }
         _ => {
-            if let Some(mut paint) = build_paint(fill, colors, w, h, opacity) {
+            if let Some(gradient) = fill.get("gradient")
+                && gradient.get("type").and_then(Value::as_str) == Some("conic")
+                && let Some(stops) = gradient_stops(gradient, colors, alpha)
+            {
+                paint_conic(pixmap, path, gradient, stops, (w, h), transform, blend, mask);
+            } else if let Some(mut paint) = build_paint(fill, colors, w, h, opacity) {
                 paint.blend_mode = blend;
                 pixmap.fill_path(path, &paint, FillRule::Winding, transform, mask);
             }
@@ -562,6 +659,15 @@ mod tests {
     }
 
     fn painted(fills: Value, document: &Value) -> Vec<(u8, u8, u8)> {
+        painted_at(fills, document, None, [(80, 80), (240, 80), (5, 5)])
+    }
+
+    fn painted_at<const N: usize>(
+        fills: Value,
+        document: &Value,
+        time: Option<f64>,
+        places: [(u32, u32); N],
+    ) -> Vec<(u8, u8, u8)> {
         let colors = ColorContext::from_document(document, None);
         let mut pixmap = Pixmap::new(320, 320).unwrap();
         let rect = tiny_skia::Rect::from_xywh(0.0, 0.0, 320.0, 320.0).unwrap();
@@ -569,9 +675,9 @@ mod tests {
         let none = Transform::identity();
         for fill in painting_order(fills.as_array().unwrap(), None) {
             let blend = BlendMode::SourceOver;
-            paint_fill(&mut pixmap, &path, fill, &colors, (320.0, 320.0), none, 1.0, blend, None);
+            paint_fill(&mut pixmap, &path, fill, &colors, (320.0, 320.0), none, 1.0, blend, None, time);
         }
-        [(80, 80), (240, 80), (5, 5)]
+        places
             .map(|(x, y)| pixmap.pixel(x, y).map_or((0, 0, 0), |p| (p.red(), p.green(), p.blue())))
             .to_vec()
     }
@@ -590,6 +696,88 @@ mod tests {
         // A palette recolours what the tile was drawn with.
         let blue = json!({ "variables": { "values": { "accent": "#0000ff" } } });
         assert_eq!(painted(json!([red, tile]), &blue)[0], (0, 0, 255));
+    }
+
+    /// A white dot of 40 units in the middle of a black tile, which moves.
+    fn moving(direction: &str, scale: f64) -> Value {
+        json!([{ "kind": "pattern", "pattern": {
+            "scale": scale, "motion": { "direction": direction, "period": 4 },
+            "tile": { "viewBox": [0, 0, 160, 160], "paths": [
+                { "d": "M0 0H160V160H0Z", "fill": "#000000" }, { "d": "M60 60H100V100H60Z", "fill": "#ffffff" },
+            ] },
+        } }])
+    }
+
+    #[test]
+    fn a_moving_pattern_goes_one_tile_a_lap_and_rests_without_a_time() {
+        let level = |fills: &Value, time, at| painted_at(fills.clone(), &Value::Null, time, [at])[0].0;
+        let dot_at = |fills: &Value, time, at| level(fills, time, at) > 250;
+        // A quarter of a lap: 40 units from the centre of a tile, 80.
+        for (direction, at) in [("right", (120, 80)), ("left", (40, 80)), ("up", (80, 40)), ("down", (80, 120))] {
+            let fills = moving(direction, 1.0);
+            assert!(moves(fills.as_array().unwrap(), None));
+            assert!(dot_at(&fills, None, (80, 80)) && !dot_at(&fills, None, at), "{direction}");
+            assert!(dot_at(&fills, Some(1000.0), at), "{direction}");
+            assert!(!dot_at(&fills, Some(1000.0), (80, 80)), "{direction}");
+            assert!(dot_at(&fills, Some(400_004_000.0), (80, 80)), "{direction}");
+        }
+        // Twice the scale, twice the way.
+        assert!(dot_at(&moving("right", 2.0), Some(1000.0), (240, 160)));
+
+        // The dot of the second tile, centred at 240, goes out to 276 and back.
+        let zoom = |direction, time| dot_at(&moving(direction, 1.0), Some(time), (285, 285));
+        assert!(!zoom("zoom-in", 0.0) && zoom("zoom-in", 2000.0) && !zoom("zoom-in", 4000.0));
+        assert!(zoom("zoom-out", 0.0) && !zoom("zoom-out", 2000.0));
+        let pulse = |time| level(&moving("pulse", 1.0), Some(time), (80, 80));
+        assert!(pulse(0.0) == 255 && pulse(2000.0).abs_diff(166) < 2, "{}", pulse(2000.0));
+
+        for odd in [json!({ "period": 0 }), json!({ "period": 4, "direction": "sideways" }), json!({})] {
+            let mut fills = moving("right", 1.0);
+            fills[0]["pattern"]["motion"] = odd;
+            assert!(!moves(fills.as_array().unwrap(), None));
+            assert!(dot_at(&fills, Some(1000.0), (80, 80)));
+        }
+        for direction in ["right", "zoom-in", "pulse"] {
+            let mut fast = moving(direction, 1.0);
+            fast[0]["pattern"]["motion"]["period"] = json!(1e-320);
+            assert!(dot_at(&fast, Some(1000.0), (80, 80)), "{direction}");
+        }
+    }
+
+    #[test]
+    fn a_pattern_that_spreads_keeps_the_speed_of_one_tile() {
+        let fills = |spread| {
+            json!([{ "kind": "pattern", "pattern": {
+                "preset": "clouds", "colors": ["#ffffff"], "bg": "#000000", "spread": spread,
+                "motion": { "period": 2 },
+            } }])
+        };
+        let places: [(u32, u32); 600] = std::array::from_fn(|i| (i as u32 % 30 * 5, i as u32 / 30 * 16));
+        let later = places.map(|(x, y)| (x + 80, y));
+        for spread in [1, 2] {
+            let still = painted_at(fills(spread), &Value::Null, None, places);
+            assert!(painted_at(fills(spread), &Value::Null, Some(1000.0), later) == still, "{spread}");
+            assert!(painted_at(fills(spread), &Value::Null, Some(1000.0), places) != still, "{spread}");
+        }
+    }
+
+    #[test]
+    fn a_conic_gradient_turns_clockwise_from_the_top() {
+        let quarters = |angle: Option<f64>| {
+            let stop = |at: f64, color: &str| json!({ "at": at, "color": color });
+            let mut gradient = json!({ "type": "conic", "stops": [
+                stop(0.0, "#ff0000"), stop(0.25, "#ff0000"), stop(0.25, "#00ff00"), stop(0.5, "#00ff00"),
+                stop(0.5, "#0000ff"), stop(0.75, "#0000ff"), stop(0.75, "#ffffff"), stop(1.0, "#ffffff"),
+            ] });
+            if let Some(angle) = angle {
+                gradient["angle"] = json!(angle);
+            }
+            let corners = [(300, 20), (300, 300), (20, 300), (20, 20)];
+            painted_at(json!([{ "kind": "gradient", "gradient": gradient }]), &Value::Null, None, corners)
+        };
+        let (red, green, blue, white) = ((255, 0, 0), (0, 255, 0), (0, 0, 255), (255, 255, 255));
+        assert_eq!(quarters(None), [red, green, blue, white]);
+        assert_eq!(quarters(Some(90.0)), [white, red, green, blue]);
     }
 
     #[test]
