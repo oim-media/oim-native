@@ -2,6 +2,7 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::color::ColorContext;
+use crate::effects::apply_image_filters;
 use base64::Engine as _;
 use serde_json::Value;
 use std::collections::HashMap;
@@ -10,8 +11,8 @@ use std::hash::{Hash, Hasher};
 use std::io::Cursor;
 use std::sync::{Arc, Mutex, OnceLock};
 use tiny_skia::{
-    BlendMode, Color, FilterQuality, GradientStop, LinearGradient, Paint, Pattern, Pixmap,
-    PixmapPaint, Point, RadialGradient, SpreadMode, Transform,
+    BlendMode, Color, FillRule, FilterQuality, GradientStop, LinearGradient, Paint, PathBuilder, Pattern,
+    Pixmap, PixmapPaint, Point, RadialGradient, Rect, SpreadMode, Transform,
 };
 
 /// Map OIM 2.0 `blend` string to `tiny_skia::BlendMode`.
@@ -339,80 +340,98 @@ pub fn build_paint<'a>(
     }
 }
 
-/// Draw a source pixmap into `dst` inside `(0..w, 0..h)` with the given `fit` mode (`contain`, `cover`, `fill`) and optional flip.
-#[allow(clippy::too_many_arguments)]
-pub fn draw_fitted_pixmap_ex(
-    dst: &mut Pixmap,
-    src: &Pixmap,
-    w: f32,
-    h: f32,
-    fit: &str,
-    flip_x: bool,
-    flip_y: bool,
-    transform: Transform,
-    opacity: f32,
-    blend_mode: BlendMode,
-) {
-    let sw = src.width() as f32;
-    let sh = src.height() as f32;
-    if sw <= 0.0 || sh <= 0.0 || w <= 0.0 || h <= 0.0 {
-        return;
-    }
-
-    let (sx, sy) = match fit {
-        "fill" => (w / sw, h / sh),
-        "contain" | "scale-down" => {
-            let s = (w / sw).min(h / sh);
-            (s, s)
-        }
-        _ => {
-            // "cover" default
-            let s = (w / sw).max(h / sh);
-            (s, s)
-        }
+/// How a picture sits in its box: `fit`, `crop`, `flipX` and `flipY` of `picture`.
+fn picture_transform(picture: &Value, sw: f32, sh: f32, w: f32, h: f32) -> Transform {
+    let crop = picture.get("crop");
+    let part = |key: &str, neutral: f64, min: f64, max: f64| {
+        let v = crop.and_then(|c| c.get(key)).and_then(Value::as_f64).unwrap_or(neutral);
+        v.clamp(min, max) as f32
     };
-    let dx = (w - sw * sx) * 0.5;
-    let dy = (h - sh * sy) * 0.5;
-
-    let mut img_tf = transform;
-    if flip_x {
-        img_tf = img_tf.pre_translate(w, 0.0).pre_scale(-1.0, 1.0);
-    }
-    if flip_y {
-        img_tf = img_tf.pre_translate(0.0, h).pre_scale(1.0, -1.0);
-    }
-    img_tf = img_tf.pre_translate(dx, dy).pre_scale(sx, sy);
-
-    let paint = PixmapPaint {
-        opacity: opacity.clamp(0.0, 1.0),
-        blend_mode,
-        quality: FilterQuality::Bicubic,
+    let (at_x, at_y) = (part("x", 50.0, 0.0, 100.0) / 100.0, part("y", 50.0, 0.0, 100.0) / 100.0);
+    let zoom = part("zoom", 1.0, 1.0, 10.0);
+    let flip = |key: &str| {
+        if picture.get(key).and_then(Value::as_bool) == Some(true) { -zoom } else { zoom }
     };
-    dst.draw_pixmap(0, 0, src.as_ref(), &paint, img_tf, None);
+
+    let cover = (w / sw).max(h / sh);
+    let contain = (w / sw).min(h / sh);
+    // A crop always covers the box, whatever the fit says.
+    let (sx, sy) = match picture.get("fit").and_then(Value::as_str) {
+        _ if crop.is_some() => (cover, cover),
+        Some("fill") => (w / sw, h / sh),
+        Some("contain" | "scale-down") => (contain, contain),
+        _ => (cover, cover),
+    };
+    // The point the crop names stays in its place while the picture grows or turns over.
+    Transform::from_translate(w * at_x, h * at_y)
+        .pre_scale(flip("flipX"), flip("flipY"))
+        .pre_translate(-sw * sx * at_x, -sh * sy * at_y)
+        .pre_scale(sx, sy)
 }
 
-/// Draw a source pixmap into `dst` inside `(0..w, 0..h)` with the given `fit` mode (`contain`, `cover`, `fill`).
-pub fn draw_fitted_pixmap(
+/// Draw `src` into the box `(0..w, 0..h)` as the image paint or image block `picture` says.
+/// Nothing is painted outside the box.
+pub fn draw_picture(
     dst: &mut Pixmap,
     src: &Pixmap,
+    picture: &Value,
     w: f32,
     h: f32,
-    fit: &str,
     transform: Transform,
     opacity: f32,
 ) {
-    draw_fitted_pixmap_ex(
-        dst,
-        src,
-        w,
-        h,
-        fit,
-        false,
-        false,
-        transform,
-        opacity,
-        BlendMode::SourceOver,
-    );
+    let (sw, sh) = (src.width() as f32, src.height() as f32);
+    if w <= 0.0 || h <= 0.0 {
+        return;
+    }
+    let place = picture_transform(picture, sw, sh, w, h);
+    let visible = Rect::from_xywh(0.0, 0.0, sw, sh)
+        .and_then(|r| r.transform(place))
+        .and_then(|r| Rect::from_ltrb(r.left().max(0.0), r.top().max(0.0), r.right().min(w), r.bottom().min(h)));
+    let Some(visible) = visible else {
+        return;
+    };
+    let paint = Paint {
+        shader: Pattern::new(
+            src.as_ref(),
+            SpreadMode::Pad,
+            FilterQuality::Bicubic,
+            opacity.clamp(0.0, 1.0),
+            place,
+        ),
+        ..Paint::default()
+    };
+    let path = PathBuilder::from_rect(visible);
+    dst.fill_path(&path, &paint, FillRule::Winding, transform, None);
+}
+
+/// Draw the image paint `fill`, with its filters, over the box `(0..w, 0..h)`.
+pub fn paint_image_fill(
+    dst: &mut Pixmap,
+    fill: &Value,
+    w: f32,
+    h: f32,
+    transform: Transform,
+    layer_opacity: f32,
+) {
+    let Some(uri) = fill.get("src").and_then(Value::as_str).filter(|s| s.starts_with("data:image/"))
+    else {
+        return;
+    };
+    let Some(src) = decode_data_uri_pixmap_cached(uri) else {
+        return;
+    };
+    let opacity = layer_opacity * fill.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+    let Some(filters) = fill.get("filters") else {
+        draw_picture(dst, &src, fill, w, h, transform, opacity);
+        return;
+    };
+    if let Some(mut alone) = Pixmap::new(dst.width(), dst.height()) {
+        draw_picture(&mut alone, &src, fill, w, h, transform, opacity);
+        let scale = transform.sx.hypot(transform.ky).max(0.01);
+        apply_image_filters(&mut alone, filters, scale, false);
+        dst.draw_pixmap(0, 0, alone.as_ref(), &PixmapPaint::default(), Transform::identity(), None);
+    }
 }
 
 /// Canonical named gradient presets from `@oim-media/core/src/v2/gradient-presets.ts`.
@@ -469,5 +488,44 @@ pub fn pixmap_pattern<'a>(pm: &'a Pixmap, opacity: f32) -> Paint<'a> {
         ),
         anti_alias: true,
         ..Paint::default()
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    /// A 200 x 100 picture, red on the left and blue on the right, drawn in a 100 x 100 box
+    /// of a larger canvas; the colours at a quarter, half and three quarters of the box.
+    fn drawn(picture: Value) -> [[u8; 3]; 3] {
+        let mut src = Pixmap::new(200, 100).expect("pixmap");
+        for (i, px) in src.data_mut().as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            px.copy_from_slice(if i % 200 < 100 { &[255, 0, 0, 255] } else { &[0, 0, 255, 255] });
+        }
+        let mut dst = Pixmap::new(300, 300).expect("pixmap");
+        let place = Transform::from_translate(100.0, 100.0);
+        draw_picture(&mut dst, &src, &picture, 100.0, 100.0, place, 1.0);
+        for outside in [(97, 150), (203, 150), (150, 97), (150, 203)] {
+            assert_eq!(dst.pixel(outside.0, outside.1).map(|p| p.alpha()), Some(0), "spills");
+        }
+        [125, 145, 175].map(|x| {
+            let p = dst.pixel(x, 150).expect("inside");
+            [p.red(), p.green(), p.blue()]
+        })
+    }
+
+    #[test]
+    fn a_crop_chooses_the_part_and_wins_over_the_fit() {
+        const RED: [u8; 3] = [255, 0, 0];
+        const BLUE: [u8; 3] = [0, 0, 255];
+        assert_eq!(drawn(json!({})), [RED, RED, BLUE]);
+        assert_eq!(drawn(json!({ "crop": { "x": 0, "y": 50, "zoom": 1 } })), [RED; 3]);
+        assert_eq!(drawn(json!({ "crop": { "x": 100, "y": 0, "zoom": 1 }, "fit": "contain" })), [BLUE; 3]);
+        assert_eq!(drawn(json!({ "crop": { "x": 40, "y": 50, "zoom": 1 } })), [RED, RED, BLUE]);
+        assert_eq!(drawn(json!({ "crop": { "x": 40, "y": 50, "zoom": 4 } })), [RED; 3]);
+        assert_eq!(drawn(json!({ "crop": { "x": 10, "y": 50, "zoom": 1 } })), [RED; 3]);
+        assert_eq!(drawn(json!({ "flipX": true })), [BLUE, BLUE, RED]);
     }
 }

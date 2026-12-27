@@ -20,12 +20,14 @@ mod woff;
 use crate::animate::{evaluate_layer_animation, has_animations, hit_test_layers};
 use crate::artistic::{ArtisticCache, build_svg_fontdb, render_artistic_text_layer};
 use crate::color::ColorContext;
-use crate::effects::{apply_image_filters, gaussian_blur};
+use crate::effects::{apply_image_filters, apply_layer_filters, has_layer_filters};
 use crate::geometry::{
-    apply_mask_layer, build_shape_path, paint_shape, paint_shape_masked, render_svg_paths,
+    apply_mask_layer, build_shape_path, paint_backdrop, paint_shape, paint_shape_masked,
+    render_svg_paths, round_corners,
 };
 use crate::paint::{
-    build_paint, decode_data_uri_pixmap_cached, decode_png_pixmap, draw_fitted_pixmap,
+    build_paint, decode_data_uri_pixmap_cached, decode_png_pixmap, draw_picture,
+    paint_image_fill, parse_blend_mode,
     pixmap_to_straight_rgba, pixmap_to_straight_rgba_into, resolve_resource,
 };
 use crate::text::{TextLayerCache, build_font_system, render_text_layer};
@@ -37,7 +39,7 @@ use std::fmt;
 use std::hash::{Hash, Hasher};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::SystemTime;
-use tiny_skia::{FillRule, PathBuilder, Pixmap, PixmapPaint, Rect, Transform};
+use tiny_skia::{FillRule, FilterQuality, PathBuilder, Pixmap, PixmapPaint, Rect, Transform};
 
 pub use oim::{DEFAULT_LANGUAGE, OimError, ReeditPermission, SecurityStatus};
 
@@ -333,16 +335,13 @@ impl OimDocument {
                     let fill = resolve_resource(raw_fill, resources);
                     if fill.get("kind").and_then(Value::as_str) == Some("image") {
                         if let Some(uri) = fill.get("src").and_then(Value::as_str) {
-                            let fit = fill.get("fit").and_then(Value::as_str).unwrap_or("cover");
                             let op = fill.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
                             if uri == "oim:base" {
                                 if let Some(base) = self.base_pixmap.as_ref() {
-                                    draw_fitted_pixmap(&mut bg_pm, base, cw, ch, fit, root_tf, op);
+                                    draw_picture(&mut bg_pm, base, fill, cw, ch, root_tf, op);
                                 }
-                            } else if uri.starts_with("data:image/")
-                                && let Some(pm) = decode_data_uri_pixmap_cached(uri)
-                            {
-                                draw_fitted_pixmap(&mut bg_pm, &pm, cw, ch, fit, root_tf, op);
+                            } else {
+                                paint_image_fill(&mut bg_pm, fill, cw, ch, root_tf, 1.0);
                             }
                         }
                     } else if let Some(paint) = build_paint(fill, &colors, cw, ch, 1.0) {
@@ -466,23 +465,19 @@ impl OimDocument {
 
         let layer_type = layer.get("type").and_then(Value::as_str).unwrap_or("");
 
-        // If layer has a `blur` effect, render into an offscreen pixmap, blur it, and composite back
-        let layer_blur_radius = layer
-            .get("effects")
-            .and_then(Value::as_array)
-            .and_then(|arr| {
-                arr.iter()
-                    .find(|fx| fx.get("kind").and_then(Value::as_str) == Some("blur"))
-                    .and_then(|fx| fx.get("radius").and_then(Value::as_f64))
-                    .map(|v| v as f32)
-            })
-            .unwrap_or(0.0);
+        let masks = layer.get("mask").is_some();
+        if layer_type == "shape" && !masks {
+            paint_backdrop(pixmap, layer, w, h, tf);
+        }
 
-        if layer_blur_radius > 0.1
-            && let Some(mut offscreen) = Pixmap::new(pixmap.width(), pixmap.height())
+        // Blur, shadows and glows come from what the layer paints: it is painted apart first.
+        let is_text = layer_type == "text";
+        if !masks
+            && has_layer_filters(layer, is_text)
+            && let Some(mut alone) = Pixmap::new(pixmap.width(), pixmap.height())
         {
             self.render_layer_body(
-                &mut offscreen,
+                &mut alone,
                 font_system,
                 swash_cache,
                 layer,
@@ -497,19 +492,17 @@ impl OimDocument {
                 w,
                 h,
                 rotation,
-                opacity,
+                1.0,
                 time_ms,
             );
-            let scale = (tf.sx.hypot(tf.ky)).max(0.01);
-            gaussian_blur(&mut offscreen, layer_blur_radius * scale);
-            pixmap.draw_pixmap(
-                0,
-                0,
-                offscreen.as_ref(),
-                &tiny_skia::PixmapPaint::default(),
-                Transform::identity(),
-                None,
-            );
+            if let Some((left, top, done)) = apply_layer_filters(&alone, layer, is_text, colors, tf) {
+                let paint = PixmapPaint {
+                    opacity: opacity.clamp(0.0, 1.0),
+                    blend_mode: parse_blend_mode(layer.get("blend").and_then(Value::as_str)),
+                    ..PixmapPaint::default()
+                };
+                pixmap.draw_pixmap(left, top, done.as_ref(), &paint, Transform::identity(), None);
+            }
             return;
         }
 
@@ -608,78 +601,63 @@ impl OimDocument {
                             .and_then(Value::as_str)
                             .or_else(|| resolve_image_src(Some(v), lang))
                     });
-                    let fit = img.get("fit").and_then(Value::as_str).unwrap_or("cover");
                     if src_str == Some("oim:base") {
                         if let Some(base) = self.base_pixmap.as_ref() {
-                            draw_fitted_pixmap(pixmap, base, w, h, fit, tf, opacity);
+                            draw_picture(pixmap, base, img, w, h, tf, opacity);
                         }
                     } else if let Some(uri) = src_str
                         && uri.starts_with("data:image/")
                         && let Some(cached) = decode_data_uri_pixmap_cached(uri)
                     {
-                        let filters = img.get("filters");
-                        if tf.kx.abs() < 1e-4 && tf.ky.abs() < 1e-4 && tf.sx > 0.0 && tf.sy > 0.0 {
-                            let dst_w = (w * tf.sx).round().clamp(1.0, 4096.0) as u32;
-                            let dst_h = (h * tf.sy).round().clamp(1.0, 4096.0) as u32;
-                            let mut hasher = DefaultHasher::new();
-                            layer.get("id").and_then(Value::as_str).unwrap_or("").hash(&mut hasher);
-                            fit.hash(&mut hasher);
-                            let skey = (hasher.finish(), dst_w, dst_h);
-                            let prescaled = if let Some(hit) = self
+                        // The picture at its size on screen, filtered and with its corners, is kept:
+                        // later frames only place it.
+                        let (scale_x, scale_y) = (tf.sx.hypot(tf.ky), tf.kx.hypot(tf.sy));
+                        let dst_w = (w * scale_x).round().clamp(1.0, 4096.0) as u32;
+                        let dst_h = (h * scale_y).round().clamp(1.0, 4096.0) as u32;
+                        let mut hasher = DefaultHasher::new();
+                        layer.get("id").and_then(Value::as_str).unwrap_or("").hash(&mut hasher);
+                        let skey = (hasher.finish(), dst_w, dst_h);
+                        let kept = self
+                            .scaled_image_cache
+                            .lock()
+                            .unwrap_or_else(|e| e.into_inner())
+                            .get(&skey)
+                            .cloned();
+                        let shown = if let Some(kept) = kept {
+                            kept
+                        } else if let Some(mut spm) = Pixmap::new(dst_w, dst_h) {
+                            let fitted = Transform::from_scale(dst_w as f32 / w, dst_h as f32 / h);
+                            draw_picture(&mut spm, &cached, img, w, h, fitted, 1.0);
+                            if let Some(filters) = img.get("filters") {
+                                apply_image_filters(&mut spm, filters, scale_x, false);
+                            }
+                            round_corners(&mut spm, layer.get("corners"), w, h, fitted);
+                            let arc = Arc::new(spm);
+                            let mut guard = self
                                 .scaled_image_cache
                                 .lock()
-                                .unwrap_or_else(|e| e.into_inner())
-                                .get(&skey)
-                                .cloned()
-                            {
-                                hit
-                            } else if let Some(mut spm) = Pixmap::new(dst_w, dst_h) {
-                                draw_fitted_pixmap(
-                                    &mut spm,
-                                    &cached,
-                                    w,
-                                    h,
-                                    fit,
-                                    Transform::from_scale(dst_w as f32 / w, dst_h as f32 / h),
-                                    1.0,
-                                );
-                                if let Some(filters) = filters {
-                                    apply_image_filters(&mut spm, filters, tf.sx, false);
-                                }
-                                let arc = Arc::new(spm);
-                                let mut guard = self
-                                    .scaled_image_cache
-                                    .lock()
-                                    .unwrap_or_else(|e| e.into_inner());
-                                if guard.len() >= 16 {
-                                    guard.clear();
-                                }
-                                guard.insert(skey, Arc::clone(&arc));
-                                arc
-                            } else {
-                                return;
-                            };
-                            let paint = PixmapPaint {
-                                opacity: opacity.clamp(0.0, 1.0),
-                                ..PixmapPaint::default()
-                            };
-                            pixmap.draw_pixmap(
-                                tf.tx.round() as i32,
-                                tf.ty.round() as i32,
-                                prescaled.as_ref().as_ref(),
-                                &paint,
-                                Transform::identity(),
-                                None,
-                            );
-                        } else if let Some(filters) = filters {
-                            // Rotated: filtered at the picture's own size, so the blur is measured in it.
-                            let mut pm = (*cached).clone();
-                            let shown = (w / pm.width() as f32).max(h / pm.height() as f32).max(1e-3);
-                            apply_image_filters(&mut pm, filters, 1.0 / shown, false);
-                            draw_fitted_pixmap(pixmap, &pm, w, h, fit, tf, opacity);
+                                .unwrap_or_else(|e| e.into_inner());
+                            if guard.len() >= 16 {
+                                guard.clear();
+                            }
+                            guard.insert(skey, Arc::clone(&arc));
+                            arc
                         } else {
-                            draw_fitted_pixmap(pixmap, &cached, w, h, fit, tf, opacity);
-                        }
+                            return;
+                        };
+                        let upright =
+                            tf.kx.abs() < 1e-4 && tf.ky.abs() < 1e-4 && tf.sx > 0.0 && tf.sy > 0.0;
+                        let (left, top, place) = if upright {
+                            (tf.tx.round() as i32, tf.ty.round() as i32, Transform::identity())
+                        } else {
+                            (0, 0, tf.pre_scale(w / dst_w as f32, h / dst_h as f32))
+                        };
+                        let paint = PixmapPaint {
+                            opacity: opacity.clamp(0.0, 1.0),
+                            quality: if upright { FilterQuality::Nearest } else { FilterQuality::Bilinear },
+                            ..PixmapPaint::default()
+                        };
+                        pixmap.draw_pixmap(left, top, shown.as_ref().as_ref(), &paint, place, None);
                     }
                 }
             }
