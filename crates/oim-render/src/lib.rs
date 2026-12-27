@@ -136,7 +136,9 @@ pub struct OimDocument {
 impl OimDocument {
     /// Open and cryptographically verify an `.oim.png` file from raw bytes.
     ///
-    /// Refuses files whose signature or image seal is invalid (`oim::is_refused`).
+    /// Refuses files whose signature or image seal is invalid. A file that is unsigned, or signed
+    /// with a key that is no longer trusted, opens as the plain picture it carries: none of its
+    /// layers are painted (section 6.4 of the specification).
     pub fn from_bytes(png_bytes: &[u8]) -> Result<Self, RenderError> {
         Self::from_bytes_with_policy(png_bytes, true)
     }
@@ -148,11 +150,18 @@ impl OimDocument {
     ) -> Result<Self, RenderError> {
         let extraction = oim::extract(png_bytes).map_err(RenderError::Extract)?;
         let security = oim::verify(&extraction, SystemTime::now());
-        if enforce_security && oim::is_refused(security) {
+        // An unknown key is refused too; `oim::is_refused` leaves it out.
+        if enforce_security && (oim::is_refused(security) || security == SecurityStatus::UnknownKey)
+        {
             return Err(RenderError::Refused(security));
         }
 
-        let meta = extraction.metadata;
+        let picture_only = matches!(security, SecurityStatus::Unsigned | SecurityStatus::ExpiredKey);
+        let meta = if enforce_security && picture_only {
+            serde_json::json!({ "layers": [{ "type": "image", "image": { "src": "oim:base" } }] })
+        } else {
+            extraction.metadata
+        };
         // Lazy base PNG decode: skip decoding the full baked PNG when the document defines
         // explicit canvas dimensions and never references `oim:base`.
         let needs_base = extract_canvas_size(&meta, None).is_none() || metadata_uses_base(&meta);

@@ -6,77 +6,170 @@
 use serde_json::Value;
 use tiny_skia::Pixmap;
 
-/// Apply a separable Gaussian blur with standard deviation `sigma` (in pixels)
-/// in-place on a premultiplied `RGBA8` `tiny_skia::Pixmap`.
+/// From here three box averages are within 8/255 of the Gaussian and cost the same at any size;
+/// below, the exact kernel is short.
+const BOX_BLUR_FROM_SIGMA: f32 = 6.0;
+
+/// Apply a Gaussian blur with standard deviation `sigma` (in pixels) in-place on a
+/// premultiplied `RGBA8` `tiny_skia::Pixmap`. Only the part of the pixmap that the
+/// painted pixels can reach is touched.
 pub fn gaussian_blur(pixmap: &mut Pixmap, sigma: f32) {
     if sigma <= 0.1 {
         return;
     }
-    let w = pixmap.width() as usize;
-    let h = pixmap.height() as usize;
-    if w == 0 || h == 0 {
+    let (w, h) = (pixmap.width() as usize, pixmap.height() as usize);
+    let boxes = box_sizes(sigma);
+    let reach = if sigma < BOX_BLUR_FROM_SIGMA {
+        (sigma * 3.0).ceil() as usize
+    } else {
+        boxes.iter().map(|size| size / 2 + 1).sum()
+    };
+    let Some((x0, y0, x1, y1)) = painted_bounds(pixmap.data(), w) else {
         return;
-    }
+    };
+    let (x0, y0) = (x0.saturating_sub(reach), y0.saturating_sub(reach));
+    let (x1, y1) = ((x1 + reach).min(w), (y1 + reach).min(h));
+    let (rw, rh) = (x1 - x0, y1 - y0);
 
-    let radius = (sigma * 3.0).ceil().clamp(1.0, 96.0) as usize;
-    let mut kernel = vec![0.0f32; radius * 2 + 1];
-    let inv_2s2 = 1.0 / (2.0 * sigma * sigma);
-    let mut sum = 0.0f32;
-    for (i, k) in kernel.iter_mut().enumerate() {
-        let d = i as f32 - radius as f32;
-        let v = (-d * d * inv_2s2).exp();
-        *k = v;
-        sum += v;
+    let mut region = Vec::with_capacity(rw * rh * 4);
+    for y in y0..y1 {
+        region.extend_from_slice(&pixmap.data()[(y * w + x0) * 4..(y * w + x1) * 4]);
     }
-    for k in &mut kernel {
-        *k /= sum;
-    }
-
-    let src = pixmap.data();
-    let mut tmp = vec![0.0f32; w * h * 4];
-
-    // Horizontal pass
-    for y in 0..h {
-        let row_off = y * w;
-        for x in 0..w {
-            let mut acc = [0.0f32; 4];
-            for (ki, &kv) in kernel.iter().enumerate() {
-                let sx = (x as isize + ki as isize - radius as isize).clamp(0, (w - 1) as isize)
-                    as usize;
-                let idx = (row_off + sx) * 4;
-                acc[0] += src[idx] as f32 * kv;
-                acc[1] += src[idx + 1] as f32 * kv;
-                acc[2] += src[idx + 2] as f32 * kv;
-                acc[3] += src[idx + 3] as f32 * kv;
-            }
-            let out = (row_off + x) * 4;
-            tmp[out] = acc[0];
-            tmp[out + 1] = acc[1];
-            tmp[out + 2] = acc[2];
-            tmp[out + 3] = acc[3];
+    let mut tmp = vec![0u8; region.len()];
+    if sigma < BOX_BLUR_FROM_SIGMA {
+        let kernel = gaussian_kernel(sigma, reach);
+        convolve_columns(&region, &mut tmp, rw, &kernel);
+        convolve_rows(&tmp, &mut region, rw, &kernel);
+    } else {
+        for (size, shift) in boxes.into_iter().zip([0, 1, 0]) {
+            // Two even boxes lean half a pixel each way, so the pair stays centred.
+            let before = if size % 2 == 0 { size / 2 - shift } else { size / 2 };
+            box_columns(&region, &mut tmp, rw, size, before);
+            box_rows(&tmp, &mut region, rw, size, before);
         }
     }
+    let data = pixmap.data_mut();
+    for (row, y) in region.chunks_exact(rw * 4).zip(y0..y1) {
+        data[(y * w + x0) * 4..(y * w + x1) * 4].copy_from_slice(row);
+    }
+}
 
-    // Vertical pass
-    let dst = pixmap.data_mut();
-    for y in 0..h {
-        let row_off = y * w;
-        for x in 0..w {
-            let mut acc = [0.0f32; 4];
-            for (ki, &kv) in kernel.iter().enumerate() {
-                let sy = (y as isize + ki as isize - radius as isize).clamp(0, (h - 1) as isize)
-                    as usize;
-                let idx = (sy * w + x) * 4;
-                acc[0] += tmp[idx] * kv;
-                acc[1] += tmp[idx + 1] * kv;
-                acc[2] += tmp[idx + 2] * kv;
-                acc[3] += tmp[idx + 3] * kv;
+/// `(x0, y0, x1, y1)` of the pixels that are not fully transparent; `None` if there are none.
+fn painted_bounds(data: &[u8], w: usize) -> Option<(usize, usize, usize, usize)> {
+    let mut bounds: Option<(usize, usize, usize, usize)> = None;
+    for (y, row) in data.chunks_exact(w * 4).enumerate() {
+        let alphas = || row.iter().skip(3).step_by(4);
+        let Some(first) = alphas().position(|&a| a != 0) else {
+            continue;
+        };
+        let last = alphas().rposition(|&a| a != 0).unwrap_or(first) + 1;
+        bounds = Some(match bounds {
+            Some((x0, y0, x1, _)) => (x0.min(first), y0, x1.max(last), y + 1),
+            None => (first, y, last, y + 1),
+        });
+    }
+    bounds
+}
+
+/// The three box widths whose repeated average approaches a Gaussian, as in the
+/// `feGaussianBlur` definition: all `d` when `d` is odd, else `d`, `d`, `d + 1`.
+fn box_sizes(sigma: f32) -> [usize; 3] {
+    let d = ((sigma * 3.0 * std::f32::consts::TAU.sqrt() / 4.0 + 0.5) as usize).max(1);
+    if d % 2 == 1 { [d; 3] } else { [d, d, d + 1] }
+}
+
+/// Average of `size` pixels, starting `before` pixels back, along each row. Past the edge the
+/// edge pixel repeats. The running sum makes the cost the same for any `size`.
+fn box_rows(src: &[u8], dst: &mut [u8], w: usize, size: usize, before: usize) {
+    let n = size as u32;
+    for (s, d) in src.chunks_exact(w * 4).zip(dst.chunks_exact_mut(w * 4)) {
+        let px = |i: usize| -> [u32; 4] {
+            let at = i.saturating_sub(before).min(w - 1) * 4;
+            [s[at] as u32, s[at + 1] as u32, s[at + 2] as u32, s[at + 3] as u32]
+        };
+        let mut sum = [n / 2; 4];
+        for i in 0..size {
+            let p = px(i);
+            for c in 0..4 {
+                sum[c] += p[c];
             }
-            let out = (row_off + x) * 4;
-            dst[out] = acc[0].round().clamp(0.0, 255.0) as u8;
-            dst[out + 1] = acc[1].round().clamp(0.0, 255.0) as u8;
-            dst[out + 2] = acc[2].round().clamp(0.0, 255.0) as u8;
-            dst[out + 3] = acc[3].round().clamp(0.0, 255.0) as u8;
+        }
+        for (x, out) in d.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let (enter, leave) = (px(x + size), px(x));
+            for c in 0..4 {
+                out[c] = (sum[c] / n) as u8;
+                sum[c] = sum[c] + enter[c] - leave[c];
+            }
+        }
+    }
+}
+
+/// `box_rows` along the columns, a whole row at a time so the memory is read in order.
+fn box_columns(src: &[u8], dst: &mut [u8], w: usize, size: usize, before: usize) {
+    let stride = w * 4;
+    let h = src.len() / stride;
+    let n = size as u32;
+    let row = |i: usize| {
+        let at = i.saturating_sub(before).min(h - 1) * stride;
+        &src[at..at + stride]
+    };
+    let mut sums = vec![n / 2; stride];
+    for i in 0..size {
+        for (sum, &v) in sums.iter_mut().zip(row(i)) {
+            *sum += v as u32;
+        }
+    }
+    for (y, out) in dst.chunks_exact_mut(stride).enumerate() {
+        let edges = row(y + size).iter().zip(row(y));
+        for ((o, sum), (&enter, &leave)) in out.iter_mut().zip(&mut sums).zip(edges) {
+            *o = (*sum / n) as u8;
+            *sum = *sum + enter as u32 - leave as u32;
+        }
+    }
+}
+
+fn gaussian_kernel(sigma: f32, radius: usize) -> Vec<f32> {
+    let weights = (0..=radius * 2).map(|i| {
+        let d = i as f32 - radius as f32;
+        (-d * d / (2.0 * sigma * sigma)).exp()
+    });
+    let sum: f32 = weights.clone().sum();
+    weights.map(|v| v / sum).collect()
+}
+
+fn convolve_rows(src: &[u8], dst: &mut [u8], w: usize, kernel: &[f32]) {
+    let radius = kernel.len() / 2;
+    for (s, d) in src.chunks_exact(w * 4).zip(dst.chunks_exact_mut(w * 4)) {
+        for (x, out) in d.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+            let mut acc = [0.5f32; 4];
+            for (i, k) in kernel.iter().enumerate() {
+                let at = (x + i).saturating_sub(radius).min(w - 1) * 4;
+                for c in 0..4 {
+                    acc[c] += s[at + c] as f32 * k;
+                }
+            }
+            for c in 0..4 {
+                out[c] = acc[c] as u8;
+            }
+        }
+    }
+}
+
+fn convolve_columns(src: &[u8], dst: &mut [u8], w: usize, kernel: &[f32]) {
+    let stride = w * 4;
+    let h = src.len() / stride;
+    let radius = kernel.len() / 2;
+    let mut acc = vec![0.0f32; stride];
+    for (y, out) in dst.chunks_exact_mut(stride).enumerate() {
+        acc.fill(0.5);
+        for (i, k) in kernel.iter().enumerate() {
+            let at = (y + i).saturating_sub(radius).min(h - 1) * stride;
+            for (a, &v) in acc.iter_mut().zip(&src[at..at + stride]) {
+                *a += v as f32 * k;
+            }
+        }
+        for (o, a) in out.iter_mut().zip(&acc) {
+            *o = *a as u8;
         }
     }
 }
@@ -186,5 +279,57 @@ pub fn apply_image_filters(pixmap: &mut Pixmap, filters: &Value, scale: f32) {
 
     if blur > 0.0 {
         gaussian_blur(pixmap, blur * scale);
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::expect_used)]
+mod tests {
+    use super::*;
+    use tiny_skia::{Color, Paint, Rect, Transform};
+
+    fn square(size: u32, from: f32, side: f32) -> Pixmap {
+        let mut pm = Pixmap::new(size, size).expect("pixmap");
+        let mut paint = Paint::default();
+        paint.set_color(Color::from_rgba8(200, 100, 50, 255));
+        let rect = Rect::from_xywh(from, from, side, side).expect("rect");
+        pm.fill_rect(rect, &paint, Transform::identity(), None);
+        pm
+    }
+
+    /// The definition, slow: every pixel against the whole kernel.
+    fn exact(pm: &Pixmap, sigma: f32) -> Vec<u8> {
+        let w = pm.width() as usize;
+        let kernel = gaussian_kernel(sigma, (sigma * 3.0).ceil() as usize);
+        let mut tmp = vec![0; pm.data().len()];
+        let mut out = tmp.clone();
+        convolve_columns(pm.data(), &mut tmp, w, &kernel);
+        convolve_rows(&tmp, &mut out, w, &kernel);
+        out
+    }
+
+    #[test]
+    fn blur_matches_the_exact_gaussian_at_any_size() {
+        for sigma in [0.6, 2.0, 5.9, 6.0, 6.3, 8.0, 20.0, 41.0] {
+            // In the middle, and against the corner where the edge pixel repeats.
+            for from in [90.0, 0.0] {
+                let mut pm = square(256, from, 70.0);
+                let want = exact(&pm, sigma);
+                gaussian_blur(&mut pm, sigma);
+                let worst = pm.data().iter().zip(&want).map(|(a, b)| a.abs_diff(*b)).max();
+                assert!(worst <= Some(8), "sigma {sigma} from {from}: off by {worst:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn blur_survives_boxes_wider_than_the_picture() {
+        let mut pm = square(5, 0.0, 5.0);
+        let before = pm.data().to_vec();
+        gaussian_blur(&mut pm, 300.0);
+        assert_eq!(pm.data(), before, "a flat picture stays flat");
+        let mut empty = Pixmap::new(5, 5).expect("pixmap");
+        gaussian_blur(&mut empty, 10.0);
+        assert!(empty.data().iter().all(|&b| b == 0));
     }
 }

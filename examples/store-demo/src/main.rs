@@ -837,7 +837,6 @@ fn hydrate_oim_bytes(
 ) -> Result<(usize, Box<OimDocument>, oim_render::RenderedImage, f32), String> {
     let file_len = bytes.len();
     let doc = OimDocument::from_bytes(bytes)
-        .or_else(|_| OimDocument::from_bytes_with_policy(bytes, false))
         .map_err(|e| format!("OIM decode failed: {e}"))?;
     let lang = if doc
         .languages()
