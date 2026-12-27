@@ -16,7 +16,7 @@ const BOX_BLUR_FROM_SIGMA: f32 = 6.0;
 const MAX_SIGMA: f32 = 500.0;
 
 /// A layer needs two or three; the file says how many, and each costs a blur.
-const MAX_LAYER_FILTERS: usize = 16;
+pub const MAX_LAYER_FILTERS: usize = 16;
 
 /// An offset that comes from the file, in whole pixels. Farther than any canvas is far enough:
 /// tiny-skia panics when a position plus a width does not fit in an `i32`.
@@ -190,7 +190,7 @@ fn convolve_columns(src: &[u8], dst: &mut [u8], w: usize, kernel: &[f32]) {
 }
 
 /// The colour of a glow without one, as the web player paints it.
-const GLOW_FALLBACK: &str = "#f59e0b";
+pub const GLOW_FALLBACK: &str = "#f59e0b";
 
 /// Whether `fx` is painted from what the layer draws, not by the layer itself. A text casts its
 /// own shadows, because CSS measures those of a text in another way.

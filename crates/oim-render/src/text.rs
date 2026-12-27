@@ -2,9 +2,9 @@
 // SPDX-License-Identifier: Apache-2.0
 
 use crate::artistic::escape_xml;
-use crate::color::ColorContext;
+use crate::color::{ColorContext, parse_css_color};
 use crate::color_font::ColorGlyphs;
-use crate::effects::gaussian_blur;
+use crate::effects::{GLOW_FALLBACK, MAX_LAYER_FILTERS, gaussian_blur};
 use crate::paint::build_paint;
 use crate::woff::load_embedded_fonts;
 use cosmic_text::{
@@ -103,12 +103,13 @@ fn fake_bold_width(font_size: f32) -> f32 {
     font_size * (1.0 / 24.0 + t * (1.0 / 32.0 - 1.0 / 24.0))
 }
 
-/// Paint the letters. `Buffer::draw` would paint a see-through colour as a solid one.
+/// Paint the letters, their lines on whole pixels as browsers do. `Buffer::draw` would paint a
+/// see-through colour as a solid one.
 fn fill_letters(
     pixmap: &mut Pixmap,
     buffer: &Buffer,
     (fonts, cache): (&mut FontSystem, &mut SwashCache),
-    (dx, dy): (i32, i32),
+    (dx, dy): (f32, f32),
     color: CosmicColor,
 ) {
     let (w, h) = (pixmap.width() as i32, pixmap.height() as i32);
@@ -123,8 +124,8 @@ fn fill_letters(
                     let c = glyph.color_opt.unwrap_or(color);
                     let text = format!(
                         r##"<text x="{}" y="{}" font-size="{}" fill="#{:02x}{:02x}{:02x}" xml:space="preserve">{}</text>"##,
-                        glyph.x + glyph.x_offset * glyph.font_size + dx as f32,
-                        run.line_y + glyph.y - glyph.y_offset * glyph.font_size + dy as f32,
+                        glyph.x + glyph.x_offset * glyph.font_size + dx,
+                        (run.line_y + dy).round() + glyph.y - glyph.y_offset * glyph.font_size,
                         glyph.font_size, c.r(), c.g(), c.b(),
                         escape_xml(run.text.get(glyph.start..glyph.end).unwrap_or_default()),
                     );
@@ -135,12 +136,12 @@ fn fill_letters(
                 }
                 continue;
             }
-            let place = glyph.physical((0.0, run.line_y), 1.0);
+            let place = glyph.physical((dx, (run.line_y + dy).round()), 1.0);
             let base = glyph.color_opt.unwrap_or(color);
             cache.with_pixels(fonts, place.cache_key, base, |x, y, c| {
                 let alpha = (c.a() as u16 * base.a() as u16 + 127) / 255;
                 let c = CosmicColor::rgba(c.r(), c.g(), c.b(), alpha as u8);
-                blend_glyph_rect(data, w, h, place.x + x + dx, place.y + y + dy, 1, 1, c);
+                blend_glyph_rect(data, w, h, place.x + x, place.y + y, 1, 1, c);
             });
         }
     }
@@ -202,7 +203,7 @@ fn stroke_letters(
             if is_color_glyph(fonts, glyph) {
                 continue;
             }
-            let place = glyph.physical((0.0, run.line_y), 1.0);
+            let place = glyph.physical((dx, (run.line_y + dy).round()), 1.0);
             let Some(outline) = cache.get_outline_commands(fonts, place.cache_key) else { continue };
             let mut path = PathBuilder::new();
             for command in outline {
@@ -222,8 +223,7 @@ fn stroke_letters(
             let mut paint = Paint::default();
             paint.set_color(color);
             let stroke = Stroke { width, ..Stroke::default() };
-            let x = place.x as f32 + place.cache_key.x_bin.as_float() + dx;
-            let y = place.y as f32 + dy;
+            let (x, y) = (place.x as f32 + place.cache_key.x_bin.as_float(), place.y as f32);
             pixmap.stroke_path(&path, &paint, &stroke, Transform::from_translate(x, y), None);
         }
     }
@@ -249,6 +249,47 @@ pub fn build_font_system(meta: &Value) -> FontSystem {
     let mut db = base_system_cosmic_db().clone();
     load_embedded_fonts!(db, meta);
     FontSystem::new_with_locale_and_db("en-US".to_string(), db)
+}
+
+/// A shadow of the letters, in canvas units. `blur` is that of CSS: twice the standard deviation.
+struct TextShadow {
+    x: f32,
+    y: f32,
+    blur: f32,
+    color: Color,
+}
+
+/// The shadows a text casts. A glow is two of them, as on the web.
+fn text_shadows(layer: &Value, colors: &ColorContext) -> Vec<TextShadow> {
+    let effects = layer.get("effects").and_then(Value::as_array);
+    let mut shadows = Vec::new();
+    for fx in effects.into_iter().flatten().take(MAX_LAYER_FILTERS) {
+        let number = |key: &str| fx.get(key).and_then(Value::as_f64).unwrap_or(0.0) as f32;
+        let color = |opacity| fx.get("color").and_then(|c| colors.resolve_color(c, opacity));
+        match fx.get("kind").and_then(Value::as_str) {
+            Some("shadow") if fx.get("inner").and_then(Value::as_bool) != Some(true) => {
+                let opacity = fx.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
+                let color = color(opacity).unwrap_or(Color::BLACK);
+                shadows.push(TextShadow { x: number("x"), y: number("y"), blur: number("blur"), color });
+            }
+            Some("glow") => {
+                let color = color(1.0).or_else(|| parse_css_color(GLOW_FALLBACK)).unwrap_or(Color::BLACK);
+                let radius = number("radius");
+                shadows.extend([0.4, 1.0].map(|part| TextShadow { x: 0.0, y: 0.0, blur: radius * part, color }));
+            }
+            _ => {}
+        }
+    }
+    shadows
+}
+
+/// The colour of a mark or of its highlight: that of its role in the active palette, or its own.
+fn role_color(colors: &ColorContext, mark: &Value, opacity: f32) -> Option<Color> {
+    let role = mark.get("colorRole").and_then(Value::as_str).filter(|role| colors.vars.contains_key(*role));
+    match role {
+        Some(role) => colors.resolve_color(&serde_json::json!({ "var": role }), opacity),
+        None => colors.resolve_color(mark.get("color")?, opacity),
+    }
 }
 
 /// Render a `text` layer onto `pixmap` using `cosmic-text` (with per-layer pixmap + shadow cache).
@@ -285,16 +326,7 @@ pub fn render_text_layer(
         .get(&cache_key)
         .cloned()
     {
-        let inv_scale = 1.0 / cached.scale;
-        let tf = transform
-            .pre_translate(-cached.pad.0 * inv_scale, -cached.pad.1 * inv_scale)
-            .pre_scale(inv_scale, inv_scale);
-        let paint = PixmapPaint {
-            opacity: layer_opacity.clamp(0.0, 1.0),
-            quality: FilterQuality::Bilinear,
-            ..PixmapPaint::default()
-        };
-        pixmap.draw_pixmap(0, 0, cached.pixmap.as_ref(), &paint, tf, None);
+        draw_text(pixmap, &cached, transform, layer_opacity);
         return;
     }
 
@@ -454,10 +486,14 @@ pub fn render_text_layer(
     let cosmic_color = CosmicColor::rgba(rgba8.red(), rgba8.green(), rgba8.blue(), rgba8.alpha());
 
     // Render at scaled font metrics into a local pixmap & composite (clamped to prevent OOM)
-    let render_w = ((layout_w * scale).ceil().clamp(1.0, 4096.0)) as u32;
+    let mut render_w = ((layout_w * scale).ceil().clamp(1.0, MAX_SIDE)) as u32;
 
     // If dropCap is active, measure the big floated first letter on the left and indent the body text
     let mut body_offset_x: f32 = 0.0;
+    // What the box has of a pixel to the right and below: the letters are drawn there from the start,
+    // so that copying them to the canvas does not blur them.
+    let upright = transform.kx.abs() + transform.ky.abs() < 1e-4 && transform.sx > 0.0 && transform.sy > 0.0;
+    let (part_x, part_y) = if upright { (transform.tx.rem_euclid(1.0), transform.ty.rem_euclid(1.0)) } else { (0.0, 0.0) };
     let mut dc_buffer_opt: Option<(Buffer, CosmicColor, f32)> = None;
     if let (Some(dc), Some(letter)) = (drop_cap_cfg, drop_cap_letter.as_deref()) {
         let dc_lines = dc.get("lines").and_then(Value::as_u64).unwrap_or(2);
@@ -499,7 +535,8 @@ pub fn render_text_layer(
     let body_w = (render_w as f32 - body_offset_x).max(1.0);
     let metrics = Metrics::new(font_size * scale, line_height * scale);
     let mut buffer = Buffer::new(font_system, metrics);
-    buffer.set_wrap(font_system, Wrap::WordOrGlyph);
+    // As on the web, a word wider than its box stays whole.
+    buffer.set_wrap(font_system, Wrap::Word);
     buffer.set_size(font_system, Some(body_w), Some(MAX_SIDE));
 
     let default_family = if explicit_family.is_none() {
@@ -560,8 +597,7 @@ pub fn render_text_layer(
                     a = spaced(a, spacing);
                 }
                 if let Some(mobj) = mark
-                    && let Some(cval) = mobj.get("color")
-                    && let Some(col) = colors.resolve_color(cval, build_opacity)
+                    && let Some(col) = role_color(colors, mobj, build_opacity)
                 {
                     let u = col.to_color_u8();
                     a = a.color(CosmicColor::rgba(u.red(), u.green(), u.blue(), u.alpha()));
@@ -577,6 +613,24 @@ pub fn render_text_layer(
         }
     }
     buffer.shape_until_scroll(font_system, false);
+
+    // Then the lines take the width of that word, and the alignment says at which side of the box it leaves.
+    // shortcut: a centred text with marks leaves the web's box only at the right; do the same when a work shows it.
+    let widest = buffer.layout_runs().map(|run| run.line_w).fold(0.0, f32::max);
+    let mut before = 0.0;
+    if widest > body_w + 0.5 {
+        buffer.set_size(font_system, Some(widest.ceil()), Some(MAX_SIDE));
+        buffer.shape_until_scroll(font_system, false);
+        before = match align {
+            Align::Center => (widest.ceil() - body_w) * 0.5,
+            Align::Right => widest.ceil() - body_w,
+            _ => 0.0,
+        };
+        render_w = (body_offset_x + widest).ceil().clamp(1.0, MAX_SIDE) as u32;
+    }
+    let lines_w = render_w as f32;
+    render_w += 1;
+    body_offset_x += part_x;
 
     // Match CSS `display: flex; flex-direction: column; justify-content: center;`
     // when the layer specifies an explicit `box.height`.
@@ -598,23 +652,28 @@ pub fn render_text_layer(
     };
     // Words that do not fit leave the box on both sides, so the pixmap starts that far above it.
     let lift = (-above).max(0.0).ceil();
-    let body_offset_y = above + lift;
+    // Browsers count in whole units the ascent and descent of the font, and the room above them in
+    // the line. The web player lays the canvas out at its own size and scales it afterwards.
+    let font = buffer.layout_runs().find_map(|run| run.glyphs.first()).map(|g| g.font_id);
+    let (ascent, descent) = font.map_or((0.0, 0.0), |id| ascent_and_descent(font_system, id));
+    let (ascent, descent) = (ascent * font_size, descent * font_size);
+    let room = |ascent: f32, descent: f32| (line_height - ascent - descent) * 0.5;
+    let whole = room(ascent.round(), descent.round()).floor() + ascent.round() - room(ascent, descent) - ascent;
+    let body_offset_y = above + lift + part_y + whole * scale;
 
     // Render into a local premultiplied pixmap sized to the scaled box, then composite with full transform
     let render_h = (box_h.max(line_height * 4.0) * scale).max(body_offset_y + total_content_h);
-    let render_h = render_h.ceil().clamp(1.0, MAX_SIDE) as u32;
+    let render_h = render_h.ceil().clamp(1.0, MAX_SIDE) as u32 + 1;
     let Some(mut local) = Pixmap::new(render_w, render_h) else {
         return;
     };
-    let offset_y_i32 = body_offset_y.round() as i32;
 
-    // Draw floated drop cap letter at (0, body_offset_y)
+    // Draw floated drop cap letter at the left
     if let Some((dc_buf, dc_cosmic, _)) = &dc_buffer_opt {
         let dc_cosmic = *dc_cosmic;
-        let at = (0, offset_y_i32);
+        let at = (part_x, body_offset_y);
         fill_letters(&mut local, dc_buf, (font_system, swash_cache), at, dc_cosmic);
         let size = dc_buf.metrics().font_size / scale;
-        let at = (0.0, offset_y_i32 as f32);
         let pen = bold_pen(size, scale, dc_cosmic);
         stroke_letters(&mut local, dc_buf, (font_system, swash_cache), at, pen);
     }
@@ -635,9 +694,8 @@ pub fn render_text_layer(
             if !hl.get("enabled").and_then(Value::as_bool).unwrap_or(true) {
                 continue;
             }
-            let Some(hl_col) = hl
-                .get("color")
-                .and_then(|c| colors.resolve_color(c, build_opacity))
+            let Some(hl_col) = role_color(colors, hl, build_opacity)
+                .or_else(|| parse_css_color("rgba(245, 158, 11, 0.35)"))
             else {
                 continue;
             };
@@ -679,12 +737,7 @@ pub fn render_text_layer(
                 }
                 if x1 > x0 {
                     // As in CSS, as tall as the font and not as the line.
-                    let font = font.and_then(|id| font_system.get_font(id));
-                    let (above, below) = font.map_or((0.8, 0.2), |font| {
-                        let m = font.as_swash().metrics(&[]);
-                        let em = f32::from(m.units_per_em.max(1));
-                        (m.ascent / em, m.descent / em)
-                    });
+                    let (above, below) = font.map_or((0.8, 0.2), |id| ascent_and_descent(font_system, id));
                     let em = font_size * scale;
                     let base = body_offset_y + run.line_y;
                     let bottom = base + below * em + pad_y;
@@ -718,7 +771,7 @@ pub fn render_text_layer(
             } else {
                 (body_offset_y + run.line_top, run.line_height)
             };
-            let (hx, hw) = (0.0, render_w as f32);
+            let (hx, hw) = (part_x, lines_w);
             if hw > 0.0
                 && let Some(rect) = Rect::from_xywh(hx, top, hw, height)
             {
@@ -755,11 +808,8 @@ pub fn render_text_layer(
             }
         }
     }
-    let offset_x_i32 = body_offset_x.round() as i32;
-
-    let at = (offset_x_i32, offset_y_i32);
+    let at = (body_offset_x, body_offset_y);
     fill_letters(&mut local, &buffer, (font_system, swash_cache), at, cosmic_color);
-    let at = (offset_x_i32 as f32, offset_y_i32 as f32);
     let pen = bold_pen(font_size, scale, cosmic_color);
     stroke_letters(&mut local, &buffer, (font_system, swash_cache), at, pen);
 
@@ -787,16 +837,16 @@ pub fn render_text_layer(
         } else {
             (box_h * scale).max(font_size * scale)
         };
-        if let Some(paint) = build_paint(gfill, colors, render_w as f32, grad_h, build_opacity)
+        if let Some(paint) = build_paint(gfill, colors, lines_w, grad_h, build_opacity)
             && let Some(mut grad_pm) = Pixmap::new(render_w, render_h)
-            && let Some(rect) = Rect::from_xywh(0.0, 0.0, render_w as f32, grad_h)
+            && let Some(rect) = Rect::from_xywh(0.0, 0.0, lines_w, grad_h)
         {
             let path = PathBuilder::from_rect(rect);
             grad_pm.fill_path(
                 &path,
                 &paint,
                 FillRule::Winding,
-                Transform::from_translate(0.0, grad_y),
+                Transform::from_translate(part_x, grad_y),
                 None,
             );
             let gdata = grad_pm.data();
@@ -838,35 +888,27 @@ pub fn render_text_layer(
                 Some((width + bold * scale, color))
             }
         };
-        let (left, top) = (edge as f32, edge as f32 + offset_y_i32 as f32);
+        let (left, top) = (edge as f32, edge as f32 + body_offset_y);
         if let Some((dc_buf, _, _)) = &dc_buffer_opt {
             let size = dc_buf.metrics().font_size / scale;
             let fonts = (&mut *font_system, &mut *swash_cache);
-            stroke_letters(&mut inked, dc_buf, fonts, (left, top), pen(size));
+            stroke_letters(&mut inked, dc_buf, fonts, (left + part_x, top), pen(size));
         }
-        let at = (left + offset_x_i32 as f32, top);
+        let at = (left + body_offset_x, top);
         stroke_letters(&mut inked, &buffer, (font_system, swash_cache), at, pen(font_size));
         local = inked;
     }
     let (render_w, render_h) = (local.width(), local.height());
 
     // Composite shadows + extrusion + local glyphs into one cached padded pixmap
-    let mut max_pad: f32 = 0.0;
-    if let Some(effects) = layer.get("effects").and_then(Value::as_array) {
-        for fx in effects {
-            if fx.get("kind").and_then(Value::as_str) == Some("shadow")
-                && !fx.get("inner").and_then(Value::as_bool).unwrap_or(false)
-            {
-                let sx = fx.get("x").and_then(Value::as_f64).unwrap_or(0.0).abs() as f32;
-                let sy = fx.get("y").and_then(Value::as_f64).unwrap_or(0.0).abs() as f32;
-                let blur = fx.get("blur").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                max_pad = max_pad.max(((blur * 1.5 + sx.max(sy)) * scale).ceil().clamp(0.0, 96.0));
-            }
-        }
-    }
+    let shadows = text_shadows(layer, colors);
+    let max_pad = shadows
+        .iter()
+        .map(|s| ((s.blur * 1.5 + s.x.abs().max(s.y.abs())) * scale).ceil().clamp(0.0, 96.0))
+        .fold(0.0, f32::max);
     let pad_u = max_pad.ceil() as u32;
     // From the corner of the pixmap to the box of the text.
-    let to_box = ((pad_u + edge) as f32, (pad_u + edge) as f32 + lift);
+    let to_box = ((pad_u + edge) as f32 + before + part_x, (pad_u + edge) as f32 + lift + part_y);
     let cw = render_w + pad_u * 2;
     let ch = render_h + pad_u * 2;
     let Some(mut composed) = Pixmap::new(cw, ch) else {
@@ -874,77 +916,69 @@ pub fn render_text_layer(
     };
     let origin_tf = Transform::from_translate(pad_u as f32, pad_u as f32);
 
-    // Text drop shadows (`layer.effects` with `kind == "shadow"`): the first one is on top
-    if let Some(effects) = layer.get("effects").and_then(Value::as_array) {
-        for fx in effects.iter().rev() {
-            if fx.get("kind").and_then(Value::as_str) == Some("shadow")
-                && !fx.get("inner").and_then(Value::as_bool).unwrap_or(false)
-            {
-                let sx = fx.get("x").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                let sy = fx.get("y").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                let blur = fx.get("blur").and_then(Value::as_f64).unwrap_or(0.0) as f32;
-                let op = fx.get("opacity").and_then(Value::as_f64).unwrap_or(1.0) as f32;
-                let col = fx
-                    .get("color")
-                    .and_then(|c| colors.resolve_color(c, op * build_opacity))
-                    .unwrap_or(Color::BLACK);
-                let u = col.to_color_u8();
-                let pad = ((blur * 1.5) * scale).ceil().clamp(0.0, 64.0) as u32;
-                let sw = render_w + pad * 2;
-                let sh = render_h + pad * 2;
-                if let Some(mut shadow_pm) = Pixmap::new(sw, sh) {
-                    let ldata = local.data();
-                    let sdata = shadow_pm.data_mut();
-                    for py in 0..render_h {
-                        for px in 0..render_w {
-                            let src_i = ((py * render_w + px) * 4) as usize;
-                            let a = ldata[src_i + 3] as u16;
-                            if a == 0 {
-                                continue;
-                            }
-                            let dst_i = (((py + pad) * sw + (px + pad)) * 4) as usize;
-                            let eff_a = (u.alpha() as u16 * a + 127) / 255;
-                            sdata[dst_i] = ((u.red() as u16 * eff_a + 127) / 255) as u8;
-                            sdata[dst_i + 1] = ((u.green() as u16 * eff_a + 127) / 255) as u8;
-                            sdata[dst_i + 2] = ((u.blue() as u16 * eff_a + 127) / 255) as u8;
-                            sdata[dst_i + 3] = eff_a as u8;
-                        }
+    // The first one is on top.
+    for TextShadow { x: sx, y: sy, blur, color } in shadows.into_iter().rev() {
+        let u = color.to_color_u8();
+        let pad = ((blur * 1.5) * scale).ceil().clamp(0.0, 64.0) as u32;
+        let sw = render_w + pad * 2;
+        let sh = render_h + pad * 2;
+        if let Some(mut shadow_pm) = Pixmap::new(sw, sh) {
+            let ldata = local.data();
+            let sdata = shadow_pm.data_mut();
+            for py in 0..render_h {
+                for px in 0..render_w {
+                    let src_i = ((py * render_w + px) * 4) as usize;
+                    let a = ldata[src_i + 3] as u16;
+                    if a == 0 {
+                        continue;
                     }
-                    if blur > 0.1 {
-                        gaussian_blur(&mut shadow_pm, (blur * 0.5) * scale);
-                    }
-                    let stf = origin_tf.pre_translate(sx * scale - pad as f32, sy * scale - pad as f32);
-                    composed.draw_pixmap(0, 0, shadow_pm.as_ref(), &PixmapPaint::default(), stf, None);
+                    let dst_i = (((py + pad) * sw + (px + pad)) * 4) as usize;
+                    let eff_a = (u.alpha() as u16 * a + 127) / 255;
+                    sdata[dst_i] = ((u.red() as u16 * eff_a + 127) / 255) as u8;
+                    sdata[dst_i + 1] = ((u.green() as u16 * eff_a + 127) / 255) as u8;
+                    sdata[dst_i + 2] = ((u.blue() as u16 * eff_a + 127) / 255) as u8;
+                    sdata[dst_i + 3] = eff_a as u8;
                 }
             }
+            if blur > 0.1 {
+                gaussian_blur(&mut shadow_pm, (blur * 0.5) * scale);
+            }
+            let stf = origin_tf.pre_translate(sx * scale - pad as f32, sy * scale - pad as f32);
+            composed.draw_pixmap(0, 0, shadow_pm.as_ref(), &PixmapPaint::default(), stf, None);
         }
     }
 
     composed.draw_pixmap(0, 0, local.as_ref(), &PixmapPaint::default(), origin_tf, None);
 
-    let inv_scale = 1.0 / scale;
-    let tf = transform
-        .pre_translate(-to_box.0 * inv_scale, -to_box.1 * inv_scale)
-        .pre_scale(inv_scale, inv_scale);
-    let paint = PixmapPaint {
-        opacity: layer_opacity.clamp(0.0, 1.0),
-        quality: FilterQuality::Bilinear,
-        ..PixmapPaint::default()
-    };
-    pixmap.draw_pixmap(0, 0, composed.as_ref(), &paint, tf, None);
+    let cached = Arc::new(CachedTextLayer { pixmap: composed, pad: to_box, scale });
+    draw_text(pixmap, &cached, transform, layer_opacity);
 
     let mut guard = text_cache.lock().unwrap_or_else(|e| e.into_inner());
     if guard.len() >= 64 {
         guard.clear();
     }
-    guard.insert(
-        cache_key,
-        Arc::new(CachedTextLayer {
-            pixmap: composed,
-            pad: to_box,
-            scale,
-        }),
-    );
+    guard.insert(cache_key, cached);
+}
+
+/// Copy a text already drawn to its place.
+fn draw_text(pixmap: &mut Pixmap, text: &CachedTextLayer, transform: Transform, opacity: f32) {
+    let k = 1.0 / text.scale;
+    let tf = transform.pre_translate(-text.pad.0 * k, -text.pad.1 * k).pre_scale(k, k);
+    let paint = PixmapPaint {
+        opacity: opacity.clamp(0.0, 1.0),
+        quality: FilterQuality::Bilinear,
+        ..PixmapPaint::default()
+    };
+    pixmap.draw_pixmap(0, 0, text.pixmap.as_ref(), &paint, tf, None);
+}
+
+/// How far a font goes above and below its line, in parts of its size.
+fn ascent_and_descent(fonts: &mut FontSystem, id: fontdb::ID) -> (f32, f32) {
+    fonts.get_font(id).map_or((0.8, 0.2), |font| {
+        let m = font.as_swash().metrics(&[]);
+        let em = f32::from(m.units_per_em.max(1));
+        (m.ascent / em, m.descent / em)
+    })
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -1121,6 +1155,10 @@ mod tests {
     }
 
     fn paint(db: fontdb::Database, layer: &Value) -> (u64, Vec<u8>) {
+        paint_at(db, layer, Transform::identity())
+    }
+
+    fn paint_at(db: fontdb::Database, layer: &Value, transform: Transform) -> (u64, Vec<u8>) {
         let mut fonts = FontSystem::new_with_locale_and_db("en-US".into(), db);
         let mut pixmap = Pixmap::new(400, 100).unwrap();
         let colors = ColorContext::from_document(&Value::Null, None);
@@ -1135,7 +1173,7 @@ mod tests {
             &colors,
             400.0,
             100.0,
-            Transform::identity(),
+            transform,
             1.0,
         );
         (pixmap.data().iter().map(|v| *v as u64).sum(), pixmap.take())
@@ -1308,6 +1346,83 @@ mod tests {
         assert_eq!(hollow[0], 0);
         assert!(hollow[1].abs_diff(edged[1]) * 20 < edged[1], "{hollow:?} {edged:?}");
         assert!(channels("transparent", stroke(6.0))[1] > hollow[1] * 3 / 2);
+    }
+
+    /// The columns and rows of the canvas between which a text is more than half inked.
+    fn inked(text: Value, transform: Transform) -> [usize; 4] {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(include_bytes!("../tests/data/fraunces.ttf").to_vec());
+        let mut layer = json!({ "text": text });
+        layer["text"]["font"] = json!({ "family": "Fraunces", "size": 30 });
+        let (_, pixels) = paint_at(db, &layer, transform);
+        let ink = pixels.chunks(4).enumerate().filter(|(_, p)| p[3] > 128);
+        ink.fold([usize::MAX, 0, usize::MAX, 0], |b, (i, _)| {
+            let (x, y) = (i % 400, i / 400);
+            [b[0].min(x), b[1].max(x), b[2].min(y), b[3].max(y)]
+        })
+    }
+
+    #[test]
+    fn a_word_wider_than_its_box_stays_whole() {
+        let word = |align: &str| {
+            inked(json!({ "content": "ill ".to_owned() + &"mass".repeat(9), "align": align }), Transform::identity())
+        };
+        let ends = |align: &str| word(align)[..2].to_vec();
+        // Two lines, however wide the second is.
+        let [.., top, bottom] = word("left");
+        assert!((45..75).contains(&(bottom - top)), "{top} {bottom}");
+        // It leaves the box at the end, at the start, or at both sides.
+        assert!(ends("left")[0] > 0 && ends("left")[1] == 399, "{:?}", ends("left"));
+        assert!(ends("right")[0] == 0 && ends("right")[1] < 399, "{:?}", ends("right"));
+        assert_eq!(ends("center"), [0, 399]);
+    }
+
+    #[test]
+    fn a_line_sits_where_browsers_put_it() {
+        let foot = |transform| inked(json!({ "content": "ill" }), transform)[3];
+        // In a line of 37.5 the font goes 29 above and 8 below, with no whole unit left: the baseline is at 29.
+        assert_eq!(foot(Transform::identity()), 28);
+        // In one of 30 the room is -3.5, and half a unit counts as a whole one: 29 - 4.
+        assert_eq!(inked(json!({ "content": "ill", "lineHeight": 1 }), Transform::identity())[3], 24);
+        // The same units at half the size, 0.2 lower: 14.7.
+        assert_eq!(foot(Transform::from_row(0.5, 0.0, 0.0, 0.5, 0.0, 0.2)), 14);
+    }
+
+    #[test]
+    fn a_text_between_two_pixels_is_not_blurred() {
+        let mut db = fontdb::Database::new();
+        db.load_font_data(include_bytes!("../tests/data/fraunces.ttf").to_vec());
+        let layer = json!({ "text": { "content": "Similar", "font": { "family": "Fraunces", "size": 30 } } });
+        let at = |x, y| paint_at(db.clone(), &layer, Transform::from_translate(x, y)).1;
+        // The baseline, at 29, goes to the same pixel with 0.2 more, and to the next one with 0.5.
+        assert!(at(0.0, 0.0) == at(0.0, 0.2));
+        assert!(at(0.0, 0.0)[..400 * 4 * 90] == at(0.0, 0.5)[400 * 4..400 * 4 * 91]);
+        assert!(at(3.0, 0.0) != at(3.5, 0.0), "across, letters do have places between pixels");
+    }
+
+    #[test]
+    fn a_glow_is_two_shadows() {
+        let shadows = |effect: Value| {
+            let colors = ColorContext::from_document(&Value::Null, None);
+            let shadows = text_shadows(&json!({ "effects": [effect] }), &colors);
+            shadows.iter().map(|s| (s.x, s.y, s.blur, s.color.to_color_u8())).collect::<Vec<_>>()
+        };
+        let amber = tiny_skia::ColorU8::from_rgba(0xf5, 0x9e, 0x0b, 255);
+        assert_eq!(shadows(json!({ "kind": "glow", "radius": 20 })), [(0.0, 0.0, 8.0, amber), (0.0, 0.0, 20.0, amber)]);
+        assert!(shadows(json!({ "kind": "shadow", "inner": true })).is_empty());
+        let glow = json!({ "effects": [{ "kind": "glow", "radius": 6, "color": "#00ff00" }] });
+        let [_, green, _] = channels("#ff0000", glow);
+        assert!(green > 100, "{green}");
+    }
+
+    #[test]
+    fn a_mark_takes_the_colour_of_its_role() {
+        let mut colors = ColorContext::from_document(&Value::Null, None);
+        let mark = json!({ "colorRole": "accent", "color": "#00ff00" });
+        let color = |colors: &ColorContext| role_color(colors, &mark, 1.0).unwrap().to_color_u8();
+        assert_eq!(color(&colors).green(), 255);
+        colors.vars.insert("accent".into(), "#ff0000".into());
+        assert_eq!((color(&colors).red(), color(&colors).green()), (255, 0));
     }
 
     #[test]
