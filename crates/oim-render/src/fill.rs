@@ -19,6 +19,8 @@ use tiny_skia::{
 
 /// The side of a tile, in canvas units, before the pattern's scale.
 const TILE: f64 = 160.0;
+/// The most pixels a side of a drawn tile. Noise, worked out pixel by pixel, has a lower limit.
+const MAX_TILE: f32 = 2048.0;
 const DEFAULT_COUNT: f64 = 15.0;
 const DEFAULT_DISPERSION: f64 = 0.5;
 /// Figures of a drawing. Core holds the spread layout to it; here it is the limit of all.
@@ -417,11 +419,11 @@ pub fn noise(ink: &str, frequency: &str, octaves: u8) -> String {
 }
 
 type DrawnKey = (String, u32, u32, [u32; 6]);
+static DRAWN: Mutex<Vec<(DrawnKey, Arc<Pixmap>)>> = Mutex::new(Vec::new());
 
 /// The markup drawn on a pixmap of that size. The last ones are kept: a background is the same
 /// in every frame of an animation.
 pub fn draw(svg: String, width: u32, height: u32, tf: Transform) -> Option<Arc<Pixmap>> {
-    static DRAWN: Mutex<Vec<(DrawnKey, Arc<Pixmap>)>> = Mutex::new(Vec::new());
     const KEPT: usize = 8;
     let place = [tf.sx, tf.kx, tf.ky, tf.sy, tf.tx, tf.ty].map(f32::to_bits);
     let key = (svg, width, height, place);
@@ -542,6 +544,7 @@ fn paint_tile(
     path: &Path,
     svg: String,
     (drawn_side, side): (f32, f32),
+    max_pixels: f32,
     at: Transform,
     opacity: f32,
     transform: Transform,
@@ -549,7 +552,7 @@ fn paint_tile(
     mask: Option<&Mask>,
 ) {
     // Drawn at the size it is seen, so it is not blurred when it repeats.
-    let pixels = (side * transform.sx.hypot(transform.ky)).round().clamp(1.0, 2048.0);
+    let pixels = (side * transform.sx.hypot(transform.ky)).round().clamp(1.0, max_pixels);
     let k = pixels / drawn_side;
     let Some(tile) = draw(svg, pixels as u32, pixels as u32, Transform::from_scale(k, k)) else { return };
     let k = side / pixels;
@@ -587,9 +590,9 @@ fn paint_texture(
     let ink = ink.unwrap_or("#ffffff");
     let size = number("size").filter(|s| *s != 0.0).unwrap_or(20.0).max(2.0);
     let thickness = |usual| number("thickness").unwrap_or(usual).max(0.5);
-    let mut tile = |figure: String, side: f32| {
+    let mut tile = |figure: String, side: f32, max_pixels: f32| {
         let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{side}" height="{side}">{figure}</svg>"#);
-        paint_tile(pixmap, path, svg, (side, side), Transform::identity(), alpha, transform, blend, mask);
+        paint_tile(pixmap, path, svg, (side, side), max_pixels, Transform::identity(), alpha, transform, blend, mask);
         Some(())
     };
     let drawn = crate::color::parse_css_color(ink).unwrap_or(Color::WHITE);
@@ -601,9 +604,9 @@ fn paint_texture(
     let shaders = match texture.get("type").and_then(Value::as_str)? {
         "dots" | "puntos" => {
             let (middle, r) = (size * 0.5, thickness(2.0));
-            return tile(format!(r#"<circle cx="{middle}" cy="{middle}" r="{r}" fill="{ink}"/>"#), size);
+            return tile(format!(r#"<circle cx="{middle}" cy="{middle}" r="{r}" fill="{ink}"/>"#), size, MAX_TILE);
         }
-        "grain" | "grano" => return tile(noise(ink, "0.8", 3), 128.0),
+        "grain" | "grano" => return tile(noise(ink, "0.8", 3), 128.0, crate::texture::MAX_SIDE),
         "rings" | "anillos" => {
             // One unit after the ring it is gone, and the next lap begins.
             let lap = size + 1.0;
@@ -664,7 +667,7 @@ pub fn paint_fill(
             let gone = |tiles: f64| (tiles * step).rem_euclid(side) as f32;
             let at = Transform::from_translate(gone(right), gone(down)).pre_scale(zoom as f32, zoom as f32);
             let sides = (drawn_side as f32, side as f32);
-            paint_tile(pixmap, path, svg, sides, at, alpha * fade as f32, transform, blend, mask);
+            paint_tile(pixmap, path, svg, sides, MAX_TILE, at, alpha * fade as f32, transform, blend, mask);
         }
         Some("texture") => {
             let alpha = if fill.get("opacity").is_some() { alpha } else { 0.2 * alpha };
@@ -757,6 +760,19 @@ mod tests {
         assert_eq!(texture(json!({ "type": "anillos" })), texture(json!({ "type": "rings", "size": 20, "thickness": 1 })));
         assert!(!texture(json!({ "type": "grain", "color": "#ffffff" })).is_empty());
         assert!(texture(json!({ "type": "waves" })).is_empty());
+    }
+
+    #[test]
+    fn a_grain_seen_very_large_is_not_worked_out_at_that_size() {
+        let colors = ColorContext::from_document(&Value::Null, None);
+        let mut pixmap = Pixmap::new(8, 8).unwrap();
+        let path = tiny_skia::PathBuilder::from_rect(Rect::from_xywh(0.0, 0.0, 8.0, 8.0).unwrap());
+        // A colour of its own, to find its drawing among the kept ones.
+        let fill = json!({ "kind": "texture", "opacity": 1, "texture": { "type": "grain", "color": "#a1b2c3" } });
+        paint_fill(&mut pixmap, &path, &fill, &colors, (8.0, 8.0), Transform::from_scale(100.0, 100.0), 1.0, BlendMode::SourceOver, None, None);
+        let kept = DRAWN.lock().unwrap_or_else(|e| e.into_inner());
+        let sides: Vec<_> = kept.iter().filter(|((svg, ..), _)| svg.contains("#a1b2c3")).map(|((_, w, h, _), _)| (*w, *h)).collect();
+        assert_eq!(sides, [(512, 512)]);
     }
 
     #[test]

@@ -14,7 +14,7 @@ use tiny_skia::{
 };
 
 /// The most pixels a side of a tile is drawn with: noise takes long. A larger one is stretched.
-const MAX_SIDE: f32 = 512.0;
+pub const MAX_SIDE: f32 = 512.0;
 /// The schema's own limits.
 const SCALES: (f64, f64) = (0.2, 5.0);
 
