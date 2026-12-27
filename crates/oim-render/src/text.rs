@@ -73,7 +73,7 @@ fn text_stroke(layer: &Value, colors: &ColorContext, lang: &str) -> Option<(f32,
     layer.get("strokes")?.as_array()?.iter().find_map(|stroke| {
         let color = colors.resolve_color(stroke.get("paint")?.get("value")?, 1.0)?;
         let width = resolve_scalar_f32(stroke.get("width")?, lang)?;
-        (width > 0.0).then_some((width.min(400.0), color))
+        (width > 0.0).then_some((width, color))
     })
 }
 
@@ -693,7 +693,9 @@ pub fn render_text_layer(
     // does, so half of it may leave the box.
     let mut edge = 0u32;
     if let Some((width, color)) = text_stroke(layer, colors, lang) {
-        edge = (width * 0.5 * scale).ceil().clamp(0.0, 64.0) as u32 + 1;
+        // As wide as the room around the letters allows.
+        let width = (width * scale).min(128.0);
+        edge = (width * 0.5).ceil() as u32 + 1;
         let Some(mut inked) = Pixmap::new(render_w + edge * 2, render_h + edge * 2) else {
             return;
         };
@@ -703,7 +705,7 @@ pub fn render_text_layer(
         let pen = |size: f32| {
             move |glyph: &cosmic_text::LayoutGlyph| {
                 let bold = if glyph.metadata == FAKE_BOLD { fake_bold_width(size) } else { 0.0 };
-                Some(((width + bold) * scale, color))
+                Some((width + bold * scale, color))
             }
         };
         let (left, top) = (edge as f32, edge as f32 + offset_y_i32 as f32);

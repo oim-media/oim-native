@@ -13,8 +13,11 @@ use tiny_skia::{
     Stroke, StrokeDash, Transform,
 };
 
-/// The most strokes and fills an icon may paint: the largest of the editor has a few dozen.
-const MAX_FIGURES: usize = 600;
+/// The most curves an icon may paint, counted once per stroke or fill that draws them: the icons
+/// of the editor have a few hundred.
+const MAX_CURVES: usize = 20_000;
+/// What a stroke or a fill counts for besides its curves, as each one may cover the whole icon.
+const STYLE_COST: usize = 32;
 
 /// Paint the icon in a box of that size. Without a time it rests on its middle frame, as the web
 /// does: most start empty.
@@ -43,7 +46,9 @@ pub fn render_lottie_layer(
         }
     };
 
-    let side = |size: f32, a: f32, b: f32| (size * a.hypot(b)).ceil().clamp(1.0, 4096.0);
+    // No sharper than the picture it goes in.
+    let most = pixmap.width().max(pixmap.height()).min(4096) as f32;
+    let side = |size: f32, a: f32, b: f32| (size * a.hypot(b)).ceil().clamp(1.0, most);
     let (pw, ph) = (side(w, transform.sx, transform.ky), side(h, transform.kx, transform.sy));
     let mut icon = Pixmap::new(pw as u32, ph as u32)?;
     // Whole and centred in its box, in canvas units, and from there to pixels.
@@ -51,7 +56,7 @@ pub fn render_lottie_layer(
     let root = Transform::from_scale(pw / w, ph / h)
         .pre_translate((w - iw * fit) * 0.5, (h - ih * fit) * 0.5)
         .pre_scale(fit, fit);
-    let mut left = MAX_FIGURES;
+    let mut left = MAX_CURVES;
     for part in data.get("layers")?.as_array()?.iter().rev() {
         paint_layer(&mut icon, part, start + frame, root, &mut left)?;
     }
@@ -167,8 +172,8 @@ fn paint_items(
             paint_items(icon, inner, frame, place.pre_concat(moved), opacity * faded, left)?;
             continue;
         }
-        // A trimmed stroke is painted path by path.
-        *left = left.checked_sub(if trim.is_some() { count.max(1) } else { 1 })?;
+        let curves: usize = paths[..count].iter().map(Path::len).sum();
+        *left = left.checked_sub(curves + STYLE_COST)?;
         let rgb = value_at(item.get("c")?, frame)?;
         let channel = |i: usize| rgb.get(i).map(|v| v.clamp(0.0, 1.0) as f32);
         let alpha = (of(item, "o")? / 100.0 * opacity).clamp(0.0, 1.0) as f32;
@@ -415,10 +420,22 @@ mod tests {
     }
 
     #[test]
-    fn an_icon_with_too_many_figures_is_left_out() {
+    fn an_icon_with_too_much_to_paint_is_left_out() {
         let stroke = json!({ "ty": "st", "c": { "k": [1, 0, 0, 1] }, "o": { "k": 100 }, "w": { "k": 2 } });
+        // The line has two verbs, and the icon brings a stroke of its own.
+        let most = MAX_CURVES / (STYLE_COST + 2);
         let with = |n: usize| painted(&icon(json!({}), &vec![stroke.clone(); n]), true, None);
-        assert!(with(MAX_FIGURES - 1).is_some());
-        assert!(with(MAX_FIGURES).is_none());
+        assert!(with(most - 1).is_some());
+        assert!(with(most).is_none());
+        // Few strokes over a long path weigh as much.
+        let long = json!({ "ty": "sh", "ks": { "k": {
+            "c": false, "v": vec![[5, 5]; 3000], "i": vec![[0, 0]; 3000], "o": vec![[0, 0]; 3000],
+        } } });
+        let with = |n: usize| {
+            let items = [vec![long.clone()], vec![stroke.clone(); n]].concat();
+            painted(&icon(json!({}), &items), true, None)
+        };
+        assert!(with(4).is_some());
+        assert!(with(6).is_none());
     }
 }
