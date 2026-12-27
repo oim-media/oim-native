@@ -14,17 +14,13 @@ use tiny_skia::{
 };
 
 /// The most pixels a side of a tile is drawn with: noise takes long. A larger one is stretched.
-const MAX_SIDE: f32 = 512.0;
+pub const MAX_SIDE: f32 = 512.0;
 /// The schema's own limits.
 const SCALES: (f64, f64) = (0.2, 5.0);
 
 /// The side of the tile, its usual blend and intensity, and its drawing with the ink `ink`.
 fn preset(name: &str, ink: &str) -> Option<(f32, &'static str, f64, String)> {
-    let noise = |frequency: &str, octaves: u8| {
-        format!(
-            r#"<filter id="t" x="0" y="0" width="100%" height="100%"><feTurbulence type="fractalNoise" baseFrequency="{frequency}" numOctaves="{octaves}" stitchTiles="stitch" result="n"/><feColorMatrix in="n" type="luminanceToAlpha" result="a"/><feFlood flood-color="{ink}"/><feComposite in2="a" operator="in"/></filter><rect width="100%" height="100%" filter="url(#t)"/>"#
-        )
-    };
+    let noise = |frequency: &str, octaves: u8| crate::fill::noise(ink, frequency, octaves);
     Some(match name {
         "film-grain-35mm" => (128.0, "overlay", 35.0, noise("0.75", 3)),
         "fine-noise" => (128.0, "overlay", 25.0, noise("0.95", 2)),
