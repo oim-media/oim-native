@@ -140,7 +140,7 @@ fn apply_easing(easing: Option<&Value>, t: f64) -> f64 {
 }
 
 /// Evaluate 1D CSS `cubic-bezier(x1, y1, x2, y2)` via Newton-Raphson + bisection fallback.
-fn cubic_bezier(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64 {
+pub fn cubic_bezier(x1: f64, y1: f64, x2: f64, y2: f64, x: f64) -> f64 {
     let mut u = x.clamp(0.0, 1.0);
     for _ in 0..8 {
         let bx = bezier_sample(x1, x2, u) - x;
@@ -218,12 +218,13 @@ pub fn hit_test_layers(
     None
 }
 
-/// Returns `true` if any layer in the document has a `loop`/`load`/`enter` animation track.
+/// Returns `true` if any layer in the document has an animation track or is an animated icon.
 pub fn has_animations(layers: &[Value]) -> bool {
     layers.iter().any(|l| {
         if l.get("animations")
             .and_then(Value::as_array)
             .is_some_and(|a| !a.is_empty())
+            || l.get("lottie").is_some()
         {
             return true;
         }
@@ -254,6 +255,12 @@ mod tests {
         let mid = evaluate_layer_animation(&layer, 500.0);
         assert!((mid.rotation_deg - 180.0).abs() < 1e-2);
         assert!((mid.opacity.unwrap_or(0.0) - 0.6).abs() < 1e-2);
+    }
+
+    #[test]
+    fn an_animated_icon_keeps_the_document_moving() {
+        assert!(has_animations(&[json!({ "children": [{ "lottie": { "src": "{}" } }] })]));
+        assert!(!has_animations(&[json!({ "children": [{ "id": "still" }] })]));
     }
 
     #[test]

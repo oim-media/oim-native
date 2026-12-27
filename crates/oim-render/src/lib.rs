@@ -14,6 +14,7 @@ mod effects;
 mod fill;
 mod generative;
 mod geometry;
+mod lottie;
 mod paint;
 mod text;
 mod woff;
@@ -585,6 +586,9 @@ impl OimDocument {
         }
 
         match layer_type {
+            "lottie" => {
+                lottie::render_lottie_layer(pixmap, layer, (w, h), tf, opacity, time_ms);
+            }
             "group" => {
                 // OIM 2.0 group children are already in canvas coordinates (do not double-translate by group x,y)
                 let group_tf = if rotation.abs() > f32::EPSILON {
