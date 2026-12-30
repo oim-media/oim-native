@@ -2,7 +2,7 @@
 
 Pure-native Python renderer for signed, multilingual `.oim.png` interactive images — **zero WebView, zero browser, zero Playwright, zero extra HTTP requests**.
 
-Prebuilt wheels bundle the Rust `liboim` engine (~5 MB) for **Windows x64**, **Linux x64**, and **macOS arm64**, with **48/48 (100%) OIM 2.0 visual parity** and zero required Python dependencies.
+Prebuilt wheels bundle the Rust `liboim` engine (~5 MB) for **Windows x64**, **Linux x64**, and **macOS arm64**, with zero required Python dependencies. The engine is [compared with the web player on every change](https://github.com/oim-media/oim-native/blob/main/crates/oim-render/tests/parity.rs).
 
 ## Install
 

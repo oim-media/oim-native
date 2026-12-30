@@ -1,6 +1,6 @@
 # OIM Native for Unity (`com.oim.native`)
 
-Render signed, multilingual, animated **`.oim.png`** interactive images directly onto Unity **`Texture2D`** and **`RawImage`** components — **zero WebView, zero per-frame GC allocations, 48/48 OIM 2.0 visual parity**.
+Render signed, multilingual, animated **`.oim.png`** interactive images directly onto Unity **`Texture2D`** and **`RawImage`** components — **zero WebView, zero per-frame GC allocations**. The engine is [compared with the web player on every change](https://github.com/oim-media/oim-native/blob/main/crates/oim-render/tests/parity.rs).
 
 Instead of bundling 10 localized PNGs per in-game banner, store card, or promo poster, ship **one signed `.oim.png`** and switch languages or themes at runtime in milliseconds.
 
