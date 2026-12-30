@@ -66,7 +66,9 @@ pub fn build_layer_path(geom: &Value, layer: &Value, w: f32, h: f32) -> Option<P
     let text = |key| geom.get(key).and_then(Value::as_str);
     let drawn = matches!(text("kind"), Some("line" | "ellipse" | "preset")) && text("name") != Some("rect");
     let mut strokes = layer.get("strokes").and_then(Value::as_array).into_iter().flatten();
-    let centred = strokes.find(|s| s.get("align").is_none() && s.get("paint").is_some_and(|p| p.get("value").is_some()));
+    // A colour, or a gradient: what the figure's stroke can be painted with.
+    let painted = |p: &Value| ["value", "gradient", "preset"].iter().any(|key| p.get(*key).is_some());
+    let centred = strokes.find(|s| s.get("align").is_none() && s.get("paint").is_some_and(painted));
     let width = centred.and_then(|s| s.get("width")).and_then(Value::as_f64).unwrap_or(0.0) as f32;
     let inset = if drawn { (width * 0.5).clamp(0.0, w.min(h).max(0.0) * 0.25) } else { 0.0 };
     build_shape_path(geom, layer.get("corners"), w - inset * 2.0, h - inset * 2.0)?
@@ -540,8 +542,14 @@ pub fn apply_mask_layer(
         return;
     }
 
-    // Window mode: paint layer.fills over the full canvas, cutting out `hole_mask`, then draw strokes on outline.
+    // Window mode: paint layer.fills over the full canvas (only over the mask's own box with the scope `group`),
+    // cutting out `hole_mask`, then draw strokes on outline.
     hole_mask.invert();
+    if layer.get("mask").and_then(|m| m.get("scope")).and_then(Value::as_str) == Some("group")
+        && let Some(own_box) = Rect::from_xywh(0.0, 0.0, w, h)
+    {
+        hole_mask.intersect_path(&PathBuilder::from_rect(own_box), FillRule::Winding, true, layer_tf);
+    }
     if let Some(fills) = layer.get("fills").and_then(Value::as_array)
         && let Some(canvas_rect) = Rect::from_xywh(0.0, 0.0, canvas_w, canvas_h)
     {
@@ -900,6 +908,37 @@ mod tests {
         for figure in [json!({ "kind": "rect" }), preset("rect")] {
             assert_eq!(bounds(figure, stroked(8.0)), [0.0, 0.0, 200.0, 100.0]);
         }
+    }
+
+    #[test]
+    fn a_window_mask_scoped_to_its_group_frames_only_its_box() {
+        let alpha_outside = |mask: Value| {
+            let layer = json!({ "geometry": { "kind": "ellipse" }, "mask": mask, "fills": [{ "kind": "color", "value": "#111111" }] });
+            let colors = ColorContext::from_document(&Value::Null, None);
+            let mut pm = Pixmap::new(200, 200).expect("pixmap");
+            let own = Transform::from_translate(50.0, 50.0);
+            apply_mask_layer(&mut pm, &layer, &colors, None, 200.0, 200.0, 100.0, 100.0, Transform::identity(), own, 1.0, None);
+            let alpha = |x, y| pm.pixel(x, y).map(|p| p.alpha());
+            // The corner of its box is painted and its figure is a hole either way.
+            assert_eq!((alpha(52, 52), alpha(100, 100)), (Some(255), Some(0)));
+            alpha(10, 10)
+        };
+        assert_eq!(alpha_outside(json!({ "scope": "group" })), Some(0));
+        assert_eq!(alpha_outside(json!({})), Some(255));
+    }
+
+    #[test]
+    fn a_gradient_stroke_spans_its_figure_and_stays_in_the_box() {
+        let geometry = json!({ "kind": "ellipse" });
+        let gradient = json!({ "type": "linear", "angle": 90, "stops": [{ "color": "#ff0000", "at": 0 }, { "color": "#0000ff", "at": 1 }] });
+        let layer = json!({ "geometry": geometry, "strokes": [{ "width": 8, "paint": { "kind": "gradient", "gradient": gradient } }] });
+        let path = build_layer_path(&geometry, &layer, 100.0, 100.0).expect("path");
+        assert_eq!(path.compute_tight_bounds().map(|b| b.left().round()), Some(4.0));
+        let colors = ColorContext::from_document(&Value::Null, None);
+        let mut pm = Pixmap::new(100, 100).expect("pixmap");
+        paint_shape(&mut pm, &path, &layer, &colors, None, 100.0, 100.0, Transform::identity(), 1.0, None);
+        let at = |x| pm.pixel(x, 50).map_or((0, 0, 0), |p| (p.red(), p.blue(), p.alpha()));
+        assert!(at(4).0 > 230 && at(95).1 > 230 && at(50).2 == 0);
     }
 
     #[test]
