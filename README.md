@@ -114,7 +114,7 @@ Linux, Windows and macOS for every change. The vectors that do not match yet are
 - **Animated icons** (`lottie` layers made of paths, strokes, fills and trims, as OIM Studio writes them). A Lottie file with anything else is not drawn
 - **The 27 generated backgrounds** and the **patterns** of the specification, stored tiles included. Figures written with letters or an emoji use the font of the system, as the web does. Patterns move as the file says
 - **Texture fills**: dots, lines and crossed lines, rings and grain
-- **Texture effects** (the 8 presets of the specification: film grain, paper, dots, lines…), with their blend, intensity, scale and colour
+- **Texture effects** (the 8 presets of the specification: film grain, paper, dots, lines…) or the author's own picture, with their blend, intensity, scale and colour
 - **Masks** (`window` and `cutout`), **palettes / modes** (`light`, `dark`, variable bindings)
 - **Gaussian blur** (layers and drop shadows) and the **15 named image filters** of the specification, with `brightness`, `contrast`, `saturate`, `hueRotate` and `blur`, on pictures and on what is behind a layer (which also takes `duotone`)
 - **Keyframe animations & hit-testing** (without a time, animations are at rest as in the web player: a loop where it is most visible, an entrance at its end; `RenderOptions.time_ms` / `oim_render_rgba_at` with cubic-bezier easing, `oim_has_animations`, and `oim_hit_test`)
