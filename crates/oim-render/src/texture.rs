@@ -6,7 +6,7 @@
 
 use crate::color::{ColorContext, is_markup_color};
 use crate::fill::draw;
-use crate::geometry::build_geometry_mask;
+use crate::geometry::{build_geometry_mask, render_svg_paths};
 use crate::paint::{decode_data_uri_pixmap_cached, parse_blend_mode, resolve_resource};
 use serde_json::Value;
 use std::sync::{Arc, Mutex};
@@ -116,13 +116,25 @@ pub fn paint_textures(
     let kind = layer.get("type").and_then(Value::as_str);
     let (path, mask, place) = if kind == Some("shape") {
         let geometry = layer.get("geometry").unwrap_or(&Value::Null);
+        let paths = geometry.get("paths").and_then(Value::as_array).filter(|_| {
+            geometry.get("kind").and_then(Value::as_str) == Some("paths")
+        });
+        // A drawing (an SVG) brings its own colours: the texture goes on the paths it paints.
+        let drawing = paths.is_some_and(|all| {
+            all.len() > 1 || all.iter().any(|p| ["fill", "fillGradient", "stroke"].iter().any(|key| p.get(key).is_some()))
+        });
         // A path without a fill is an open line with no inside: it takes the texture on its box.
-        let open = geometry.get("kind").and_then(Value::as_str) == Some("paths")
-            && layer.get("fills").and_then(Value::as_array).is_none_or(Vec::is_empty);
+        let open = paths.is_some() && layer.get("fills").and_then(Value::as_array).is_none_or(Vec::is_empty);
         let (width, height) = (pixmap.width(), pixmap.height());
-        let mask = (!open)
-            .then(|| build_geometry_mask(geometry, layer.get("corners"), w, h, width, height, transform))
-            .flatten();
+        let mask = if drawing {
+            let mut alone = Pixmap::new(width, height)?;
+            render_svg_paths(&mut alone, geometry, layer, colors, w, h, transform, 1.0);
+            Some(Mask::from_pixmap(alone.as_ref(), MaskType::Alpha))
+        } else if open {
+            None
+        } else {
+            build_geometry_mask(geometry, layer.get("corners"), w, h, width, height, transform)
+        };
         (Rect::from_xywh(0.0, 0.0, w, h)?, mask, transform)
     } else {
         let all = Rect::from_xywh(0.0, 0.0, pixmap.width() as f32, pixmap.height() as f32)?;
@@ -215,9 +227,16 @@ mod tests {
         assert!(!changed(&painted(circle, lines.clone())).contains(&(51, 50)));
         // An open line has no inside: its box.
         let open = json!({ "type": "shape", "geometry": {
-            "kind": "paths", "viewBox": [0, 0, 100, 100], "paths": [{ "d": "M0 0L9 9", "stroke": "#000000" }],
+            "kind": "paths", "viewBox": [0, 0, 100, 100], "paths": [{ "d": "M0 0L9 9" }],
         } });
-        assert_eq!(changed(&painted(open, lines)).len(), 13 * 100);
+        assert_eq!(changed(&painted(open, lines.clone())).len(), 13 * 100);
+        // A drawing with its own colours, even without a fill on the layer: the paths it paints.
+        let drawing = json!({ "type": "shape", "geometry": {
+            "kind": "paths", "viewBox": [0, 0, 100, 100], "paths": [{ "d": "M0 0H50V100H0Z", "fill": "#ffffff" }],
+        } });
+        let ink = changed(&painted(drawing, lines));
+        assert_eq!(ink.len(), 13 * 50);
+        assert!(ink.iter().all(|(x, _)| (50..100).contains(x)));
     }
 
     #[test]
