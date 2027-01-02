@@ -102,6 +102,6 @@ fn canonical_vectors_look_like_the_web() {
             wrong.push(format!("{name}: {diff:.2} % differs, {allowed} % allowed"));
         }
     }
-    assert!(seen >= 54, "only {seen} vectors found");
+    assert!(seen >= 55, "only {seen} vectors found");
     assert!(wrong.is_empty(), "{}", wrong.join("\n"));
 }
