@@ -521,7 +521,7 @@ impl OimDocument {
                 1.0,
                 time_ms,
             );
-            paint_textures(&mut alone, layer, colors, (w, h), tf);
+            paint_textures(&mut alone, layer, colors, (w, h), tf, self.metadata.get("resources"));
             if let Some((left, top, done)) = apply_layer_filters(&alone, layer, is_text, colors, tf) {
                 let paint = PixmapPaint {
                     opacity: opacity.clamp(0.0, 1.0),
@@ -553,7 +553,7 @@ impl OimDocument {
             time_ms,
         );
         if !masks {
-            paint_textures(pixmap, layer, colors, (w, h), tf);
+            paint_textures(pixmap, layer, colors, (w, h), tf, self.metadata.get("resources"));
         }
     }
 

@@ -1,16 +1,17 @@
 // Copyright (c) 2026 Xue Studios LLC
 // SPDX-License-Identifier: Apache-2.0
 
-//! The `texture` effect of a layer: grain, paper or dots over what it paints
-//! (`effects/catalog.ts` of `@oim-media/core`).
+//! The `texture` effect of a layer: grain, paper, dots or a picture of its author over what it
+//! paints (`effects/catalog.ts` of `@oim-media/core`).
 
 use crate::color::{ColorContext, is_markup_color};
 use crate::fill::draw;
 use crate::geometry::build_geometry_mask;
-use crate::paint::parse_blend_mode;
+use crate::paint::{decode_data_uri_pixmap_cached, parse_blend_mode, resolve_resource};
 use serde_json::Value;
+use std::sync::{Arc, Mutex};
 use tiny_skia::{
-    FillRule, FilterQuality, Mask, MaskType, Paint, PathBuilder, Pattern, Pixmap, Rect, SpreadMode, Transform,
+    FillRule, FilterQuality, Mask, MaskType, Paint, PathBuilder, Pattern, Pixmap, PixmapPaint, Rect, SpreadMode, Transform,
 };
 
 /// The most pixels a side of a tile is drawn with: noise takes long. A larger one is stretched.
@@ -48,6 +49,47 @@ fn preset(name: &str, ink: &str) -> Option<(f32, &'static str, f64, String)> {
     })
 }
 
+/// The author's own picture of the texture `fx`, and the size of one repeat in canvas units.
+/// `None` for one that is not inside the file: its preset is painted then.
+fn picture<'a>(fx: &'a Value, resources: Option<&'a Value>) -> Option<(&'a str, f32, f32)> {
+    let image = fx.get("image")?;
+    let src = resolve_resource(image.get("src")?, resources);
+    let src = src.as_str().or_else(|| src.get("src").and_then(Value::as_str))?;
+    let inside = ["png", "jpeg", "webp"].iter().any(|kind| {
+        src.strip_prefix("data:image/").and_then(|s| s.strip_prefix(kind)).is_some_and(|s| s.starts_with(";base64,"))
+    });
+    let side = |key: &str| image.get(key).and_then(Value::as_f64).map(|v| v as f32).filter(|v| v.is_finite() && *v > 0.0);
+    inside.then_some((src, side("width")?, side("height")?))
+}
+
+type Sizes = Arc<Vec<Arc<Pixmap>>>;
+
+/// A picture and its halvings, the largest first: reduced in one go, letters or paper come out jagged.
+fn sizes(whole: Arc<Pixmap>) -> Sizes {
+    /// As many as a work may carry.
+    const KEPT: usize = 4;
+    static MADE: Mutex<Vec<Sizes>> = Mutex::new(Vec::new());
+    let mut made = MADE.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(hit) = made.iter().find(|s| s.first().is_some_and(|first| Arc::ptr_eq(first, &whole))) {
+        return Arc::clone(hit);
+    }
+    let mut all = vec![whole];
+    while let Some(last) = all.last().filter(|p| p.width().min(p.height()) > 1)
+        && let Some(mut half) = Pixmap::new(last.width() / 2, last.height() / 2)
+    {
+        let to = Transform::from_scale(half.width() as f32 / last.width() as f32, half.height() as f32 / last.height() as f32);
+        let paint = PixmapPaint { quality: FilterQuality::Bilinear, ..PixmapPaint::default() };
+        half.draw_pixmap(0, 0, last.as_ref().as_ref(), &paint, to, None);
+        all.push(Arc::new(half));
+    }
+    let all = Arc::new(all);
+    if made.len() == KEPT {
+        made.remove(0);
+    }
+    made.push(Arc::clone(&all));
+    all
+}
+
 fn textures(layer: &Value) -> impl Iterator<Item = &Value> {
     let effects = layer.get("effects").and_then(Value::as_array).into_iter().flatten();
     effects.filter(|fx| fx.get("kind").and_then(Value::as_str) == Some("texture"))
@@ -67,6 +109,7 @@ pub fn paint_textures(
     colors: &ColorContext,
     (w, h): (f32, f32),
     transform: Transform,
+    resources: Option<&Value>,
 ) -> Option<()> {
     let mut textures = textures(layer).peekable();
     textures.peek()?;
@@ -88,22 +131,35 @@ pub fn paint_textures(
     let path = PathBuilder::from_rect(path);
 
     for fx in textures {
-        let ink = fx.get("color").and_then(|c| colors.resolve_str(c)).filter(|c| is_markup_color(c));
-        let name = fx.get("preset").and_then(Value::as_str).unwrap_or("");
-        let Some((side, blend, intensity, figure)) = preset(name, ink.unwrap_or("#ffffff")) else { continue };
-        let strength = fx.get("intensity").and_then(Value::as_f64).unwrap_or(intensity) as f32 / 100.0;
-        // The web applies it twice to a layer, in the tile and over it, and once to a text.
-        let ink = strength.clamp(0.01, 1.0);
-        let alpha = if kind == Some("text") { ink } else { ink * strength.clamp(0.0, 1.0) };
-
         let scale = fx.get("scale").and_then(Value::as_f64).filter(|s| *s > 0.0).unwrap_or(1.0);
-        let seen = side * scale.clamp(SCALES.0, SCALES.1) as f32;
-        let pixels = (seen * transform.sx.hypot(transform.ky)).round().clamp(1.0, MAX_SIDE);
-        let k = pixels / side;
-        let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{side}" height="{side}">{figure}</svg>"#);
-        let Some(tile) = draw(svg, pixels as u32, pixels as u32, Transform::from_scale(k, k)) else { continue };
-        let k = seen / pixels;
-        let on_canvas = place.invert()?.pre_concat(transform).pre_scale(k, k);
+        let scale = scale.clamp(SCALES.0, SCALES.1) as f32;
+        let on_screen = scale * transform.sx.hypot(transform.ky);
+        let strength = |usual: f64| fx.get("intensity").and_then(Value::as_f64).unwrap_or(usual) as f32 / 100.0;
+
+        // The tile, what one of its pixels measures in canvas units, its usual blend and its opacity.
+        let (tile, (kx, ky), blend, alpha) = if let Some((src, width, height)) = picture(fx, resources) {
+            // In its own colours, and with the intensity once. One that cannot be read paints nothing.
+            let Some(whole) = decode_data_uri_pixmap_cached(src) else { continue };
+            let all = sizes(whole);
+            let covers = |p: &&Arc<Pixmap>| p.width() as f32 >= width * on_screen;
+            let tile = Arc::clone(all.iter().rev().find(covers).or(all.first())?);
+            let k = (width * scale / tile.width() as f32, height * scale / tile.height() as f32);
+            (tile, k, "multiply", strength(100.0).clamp(0.0, 1.0))
+        } else {
+            let ink = fx.get("color").and_then(|c| colors.resolve_str(c)).filter(|c| is_markup_color(c));
+            let name = fx.get("preset").and_then(Value::as_str).unwrap_or("");
+            let Some((side, blend, intensity, figure)) = preset(name, ink.unwrap_or("#ffffff")) else { continue };
+            // The web applies it twice to a layer, in the tile and over it, and once to a text.
+            let ink = strength(intensity).clamp(0.01, 1.0);
+            let alpha = if kind == Some("text") { ink } else { ink * strength(intensity).clamp(0.0, 1.0) };
+            let pixels = (side * on_screen).round().clamp(1.0, MAX_SIDE);
+            let svg = format!(r#"<svg xmlns="http://www.w3.org/2000/svg" width="{side}" height="{side}">{figure}</svg>"#);
+            let fitted = Transform::from_scale(pixels / side, pixels / side);
+            let Some(tile) = draw(svg, pixels as u32, pixels as u32, fitted) else { continue };
+            let k = side * scale / pixels;
+            (tile, (k, k), blend, alpha)
+        };
+        let on_canvas = place.invert()?.pre_concat(transform).pre_scale(kx, ky);
         let paint = Paint {
             shader: Pattern::new(
                 tile.as_ref().as_ref(),
@@ -135,7 +191,7 @@ mod tests {
         let grey = build_paint(&json!({ "kind": "color", "value": "#404040" }), &colors, 200.0, 200.0, 1.0).unwrap();
         pixmap.fill_rect(Rect::from_xywh(0.0, 0.0, 200.0, 200.0).unwrap(), &grey, Transform::identity(), None);
         layer["effects"] = json!([effect]);
-        paint_textures(&mut pixmap, &layer, &colors, (100.0, 100.0), Transform::from_translate(50.0, 50.0));
+        paint_textures(&mut pixmap, &layer, &colors, (100.0, 100.0), Transform::from_translate(50.0, 50.0), None);
         pixmap
     }
 
@@ -186,6 +242,48 @@ mod tests {
         assert!(changed(&painted(rect, unknown)).is_empty());
     }
 
+    /// Red on its left half and white on its right one, 8 x 4 pixels.
+    const PICTURE: &str = "data:image/png;base64,iVBORw0KGgoAAAANSUhEUgAAAAgAAAAECAYAAACzzX7wAAAAFElEQVR42mP4z8DwHwWjAQbaKwAAqh1foWMsdvcAAAAASUVORK5CYII=";
+
+    #[test]
+    fn a_picture_repeats_at_its_size_in_its_own_colours() {
+        let layer = |effect: Value| json!({ "type": "shape", "geometry": { "kind": "rect" }, "effects": [effect] });
+        let paint = |effect: Value, resources: Option<&Value>| {
+            let mut pixmap = Pixmap::new(200, 200).unwrap();
+            pixmap.fill(tiny_skia::Color::from_rgba8(0x80, 0xff, 0x80, 0xff));
+            let colors = ColorContext::from_document(&Value::Null, None);
+            let at = Transform::from_translate(20.0, 20.0);
+            paint_textures(&mut pixmap, &layer(effect), &colors, (160.0, 160.0), at, resources);
+            pixmap
+        };
+        let rgb = |p: &Pixmap, x: u32| p.pixel(x, 100).map(|c| (c.red(), c.green(), c.blue())).unwrap();
+        let near = |a: (u8, u8, u8), b: (u8, u8, u8)| {
+            a.0.abs_diff(b.0) <= 2 && a.1.abs_diff(b.1) <= 2 && a.2.abs_diff(b.2) <= 2
+        };
+        let shared = json!({ "r": { "kind": "image", "src": PICTURE } });
+        let fx = |src: Value| json!({
+            "kind": "texture", "preset": "scanlines", "intensity": 50, "scale": 2,
+            "image": { "src": src, "width": 20, "height": 10 },
+        });
+        for painted in [paint(fx(json!({ "ref": "r" })), Some(&shared)), paint(fx(json!(PICTURE)), None)] {
+            // Multiplied by red at half strength; white leaves it. One repeat is 40 wide.
+            for x in [30, 70, 150] {
+                assert!(near(rgb(&painted, x), (128, 128, 64)), "{x}: {:?}", rgb(&painted, x));
+            }
+            for x in [50, 90, 170] {
+                assert!(near(rgb(&painted, x), (128, 255, 128)), "{x}: {:?}", rgb(&painted, x));
+            }
+        }
+
+        // One that is not inside the file gives way to its preset; one that cannot be read paints nothing.
+        let mut preset = fx(json!("https://a.example/x.png"));
+        let away = paint(preset.clone(), None);
+        preset.as_object_mut().unwrap().remove("image");
+        assert!(away.data() == paint(preset, None).data());
+        let broken = paint(fx(json!("data:image/png;base64,AAAA")), None);
+        assert_eq!((rgb(&broken, 30), rgb(&broken, 50)), ((128, 255, 128), (128, 255, 128)));
+    }
+
     #[test]
     fn a_text_takes_the_texture_in_its_letters_once() {
         let mut only = Pixmap::new(20, 20).unwrap();
@@ -195,7 +293,7 @@ mod tests {
         let fx = json!({ "kind": "texture", "preset": "scanlines", "intensity": 50, "blend": "normal" });
         let text = json!({ "type": "text", "effects": [fx] });
         assert!(needs_isolation(&text, false, 1.0));
-        paint_textures(&mut only, &text, &colors, (20.0, 20.0), Transform::identity());
+        paint_textures(&mut only, &text, &colors, (20.0, 20.0), Transform::identity(), None);
         assert_eq!(only.pixel(5, 0).unwrap().red(), 128);
         assert_eq!(only.pixel(15, 0).unwrap().alpha(), 0);
 
